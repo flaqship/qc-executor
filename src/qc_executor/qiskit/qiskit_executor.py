@@ -1601,66 +1601,49 @@ class QiskitExecutor(ExecutorBase):
         circuits = circuit if isinstance(circuit, list) else [circuit]
         observables = observable if isinstance(observable, list) else [observable]
 
-        def parameter_sweeps(objects, native_attribute):
-            dimensions = {}
-            native_parameters = []
-            for obj in objects:
-                native = getattr(obj, native_attribute, obj)
-                native_parameters.extend(native.parameters)
-            for parameter in native_parameters:
-                name = parameter.vector.name if hasattr(parameter, "vector") else parameter.name
-                dimension = parameter.index + 1 if hasattr(parameter, "index") else 1
-                dimensions[name] = max(dimensions.get(name, 0), dimension)
-            arrays = {}
-            for name in sorted(dimensions):
-                if name not in parameter_values:
-                    raise ValueError(f"Parameter '{name}' not found in provided parameter values.")
-                arrays[name] = adjust_features(parameter_values[name], dimensions[name])[0]
-            shape = tuple(len(array) for array in arrays.values() if len(array) != 1)
-            dictionaries = []
-            for rows in itertools.product(*arrays.values()):
-                row_values = dict(zip(arrays, rows))
-                dictionaries.append(
-                    {
-                        parameter: (
-                            row_values[parameter.vector.name][parameter.index]
-                            if hasattr(parameter, "vector")
-                            else row_values[parameter.name][0]
-                        )
-                        for parameter in native_parameters
-                    }
-                )
-            signature = tuple((name, dimensions[name]) for name in sorted(dimensions))
-            return dictionaries, shape, signature
+        def native_parameters(objects, native_attribute):
+            # Bindings must be keyed by the native Qiskit parameter objects.
+            return [
+                parameter
+                for obj in objects
+                for parameter in getattr(obj, native_attribute, obj).parameters
+            ]
 
-        circuit_sweeps = [parameter_sweeps([item], "qiskit_circuit") for item in circuits]
-        observable_sweeps = [parameter_sweeps([item], "qiskit_operator") for item in observables]
-        pair_shapes = {
-            (*circuit_sweep[1], *observable_sweep[1])
-            for circuit_sweep in circuit_sweeps
-            for observable_sweep in observable_sweeps
-        }
-        if len(pair_shapes) > 1:
-            raise ValueError(
-                "All circuit-observable pairs must have matching parameter sweep shapes."
-            )
-        circuit_signatures = {sweep[2] for sweep in circuit_sweeps}
-        observable_signatures = {sweep[2] for sweep in observable_sweeps}
+        circuit_sweeps = [
+            self._parameter_sweep(native_parameters([item], "qiskit_circuit"), parameter_values)
+            for item in circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(native_parameters([item], "qiskit_operator"), parameter_values)
+            for item in observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
+
+        circuit_signatures = {sweep.signature for sweep in circuit_sweeps}
+        observable_signatures = {sweep.signature for sweep in observable_sweeps}
         if len(circuit_signatures) > 1 or len(observable_signatures) > 1:
-            values = np.asarray(
-                [
-                    [self._expectation_value(circ, obs, **parameter_values) for obs in observables]
-                    for circ in circuits
-                ]
+            # Fallback, not the main path: one OpTree evaluation binds a single
+            # parameter layout across all circuits (and one across all
+            # observables).  When the layouts differ, evaluate each pair
+            # separately via a recursive call.
+            values = [
+                [self._expectation_value(circ, obs, **parameter_values) for obs in observables]
+                for circ in circuits
+            ]
+            return self._squeeze_list_axes(
+                values, isinstance(circuit, list), isinstance(observable, list)
             )
-            if not isinstance(circuit, list):
-                values = values[0]
-            if not isinstance(observable, list):
-                values = values[0] if not isinstance(circuit, list) else values[:, 0, ...]
-            return values
 
-        circuit_dicts, circuit_shape, _ = parameter_sweeps(circuits, "qiskit_circuit")
-        observable_dicts, observable_shape, _ = parameter_sweeps(observables, "qiskit_operator")
+        # Main path: every circuit (and every observable) shares one layout,
+        # so a single combined sweep each drives one OpTree evaluation.
+        circuit_sweep = self._parameter_sweep(
+            native_parameters(circuits, "qiskit_circuit"), parameter_values
+        )
+        observable_sweep = self._parameter_sweep(
+            native_parameters(observables, "qiskit_operator"), parameter_values
+        )
+        circuit_dicts, circuit_shape = circuit_sweep.bindings(), circuit_sweep.shape
+        observable_dicts, observable_shape = observable_sweep.bindings(), observable_sweep.shape
         list_shape = ((len(circuits),) if isinstance(circuit, list) else ()) + (
             (len(observables),) if isinstance(observable, list) else ()
         )

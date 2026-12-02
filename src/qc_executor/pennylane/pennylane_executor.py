@@ -18,6 +18,7 @@ from pennylane.devices import Device
 from qc_executor.parameters import Parameter, Parameters
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parameters_base import ParameterSweep
 from ..quantum_circuit import QuantumCircuit
 from ..utils.data_preprocessing import adjust_features, resolve_parameter_batch_size, to_tuple
 from .pennylane_circuit import PennyLaneCircuit
@@ -316,36 +317,26 @@ class PennyLaneExecutor(ExecutorBase):
 
         return pennylane_operators, multiple_operators
 
-    def _collect_circuit_params(self, pennylane_circuit, parameter_values):
-        """Collect parameter arrays for a single PennyLane circuit."""
-        circuit_parameters = []
-        for param in pennylane_circuit.parameter_names:
-            if param not in parameter_values:
-                raise ValueError(f"Parameter '{param}' not found in provided parameter values.")
-            param_values, _ = adjust_features(
-                parameter_values[param], pennylane_circuit.parameter_dimensions[param]
-            )
-            circuit_parameters.append(param_values)
-        return circuit_parameters
-
     def _run_circuit_obs_pairs(
-        self, pennylane_circuit, pennylane_observables, circuit_parameter_tuples, parameter_values
-    ):
-        """Run all circuit–observable combinations and return the values list."""
-        circuit_values = []
-        for pennylane_obs in pennylane_observables:
-            observable_parameters = []
-            for param in pennylane_obs.parameter_names:
-                if param not in parameter_values:
-                    raise ValueError(
-                        f"Parameter '{param}' not found in provided parameter values."
-                    )
-                param_values, _ = adjust_features(
-                    parameter_values[param], pennylane_obs.parameter_dimensions[param]
-                )
-                observable_parameters.append(param_values)
+        self,
+        pennylane_circuit: PennyLaneCircuit,
+        circuit_sweep: ParameterSweep,
+        pennylane_observables: List[PennyLaneOperator],
+        observable_sweeps: List[ParameterSweep],
+    ) -> List[np.ndarray]:
+        """Run one circuit against every observable over all parameter combinations.
 
-            observable_parameter_tuples = list(product(*observable_parameters))
+        The circuit's parameter combinations are broadcast natively, one
+        QNode call per observable parameter combination.
+
+        Returns:
+            One array per observable, shaped ``(circuit_sweep.size,
+            observable_sweep.size)``.
+        """
+        batched_circuit_parameters = circuit_sweep.stacked_arguments()
+        circuit_values = []
+        for pennylane_obs, observable_sweep in zip(pennylane_observables, observable_sweeps):
+            observable_parameter_tuples = observable_sweep.arguments()
 
             @qml.qnode(self._device)
             def circuit_func(  # pylint: disable=function-redefined
@@ -358,25 +349,18 @@ class PennyLaneExecutor(ExecutorBase):
             # than relying on whatever the device was constructed with.
             circuit_func = qml.set_shots(circuit_func, shots=self._shots)
 
-            if not circuit_parameter_tuples:
-                circuit_values.append([])
-                continue
-            if not observable_parameter_tuples:
-                circuit_values.append([[] for _ in circuit_parameter_tuples])
+            if not circuit_sweep.size or not observable_parameter_tuples:
+                circuit_values.append(np.empty((circuit_sweep.size, observable_sweep.size)))
                 continue
 
-            batched_circuit_parameters = [
-                np.stack([cp[index] for cp in circuit_parameter_tuples])
-                for index in range(len(pennylane_circuit.parameter_names))
-            ]
             observable_values = []
             for op in observable_parameter_tuples:
                 batch_values = np.asarray(circuit_func(*batched_circuit_parameters, *op))
                 observable_values.append(batch_values.reshape(-1))
             circuit_values.append(
-                np.stack(observable_values, axis=-1)
-                .reshape(len(circuit_parameter_tuples), len(observable_parameter_tuples))
-                .tolist()
+                np.stack(observable_values, axis=-1).reshape(
+                    circuit_sweep.size, observable_sweep.size
+                )
             )
         return circuit_values
 
@@ -404,46 +388,31 @@ class PennyLaneExecutor(ExecutorBase):
         num_qubits = pennylane_circuits[0].num_qubits
         self._validate_device_wires(num_qubits)
 
+        circuit_sweeps = [
+            self._parameter_sweep(pennylane_circuit.parameters, parameter_values)
+            for pennylane_circuit in pennylane_circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(pennylane_obs.parameters, parameter_values)
+            for pennylane_obs in pennylane_observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
+
         values = []
-
-        for pennylane_circuit in pennylane_circuits:
-            circuit_parameters = self._collect_circuit_params(pennylane_circuit, parameter_values)
-            circuit_parameter_tuples = list(product(*circuit_parameters))
+        for pennylane_circuit, circuit_sweep in zip(pennylane_circuits, circuit_sweeps):
             circuit_values = self._run_circuit_obs_pairs(
-                pennylane_circuit,
-                pennylane_observables,
-                circuit_parameter_tuples,
-                parameter_values,
+                pennylane_circuit, circuit_sweep, pennylane_observables, observable_sweeps
             )
-            shaped_values = []
-            for pennylane_obs, observable_values in zip(pennylane_observables, circuit_values):
-                observable_parameters, _, _ = self._collect_named_params(
-                    pennylane_obs, parameter_values
-                )
-                shape = tuple(
-                    len(parameter)
-                    for parameter in (*circuit_parameters, *observable_parameters)
-                    if len(parameter) != 1
-                )
-                shaped_values.append(np.asarray(observable_values).reshape(shape))
-            values.append(shaped_values)
+            values.append(
+                [
+                    observable_values.reshape((*circuit_sweep.shape, *observable_sweep.shape))
+                    for observable_values, observable_sweep in zip(
+                        circuit_values, observable_sweeps
+                    )
+                ]
+            )
 
-        try:
-            values = np.asarray(values)
-        except ValueError as exc:
-            raise ValueError(
-                "All circuit-observable pairs must have matching parameter sweep shapes."
-            ) from exc
-
-        if not multiple_circuits:
-            values = values[0]
-            if not multiple_observables:
-                values = values[0]
-        else:
-            if not multiple_observables:
-                values = values[:, 0, ...]
-
-        return values
+        return self._squeeze_list_axes(values, multiple_circuits, multiple_observables)
 
     @staticmethod
     def _build_argnum_dict(pennylane_circuit, pennylane_observable):

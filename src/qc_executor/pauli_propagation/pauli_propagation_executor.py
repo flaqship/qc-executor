@@ -9,14 +9,12 @@ import os
 import re
 import warnings
 from concurrent.futures import ProcessPoolExecutor
-from itertools import product
 from typing import TYPE_CHECKING, Any, Dict, List, overload
 
 import numpy as np
 import sympy as sp
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
-from ..utils.data_preprocessing import adjust_features
 from .pauli_propagation_circuit import PauliPropagationCircuit
 from .pauli_propagation_operator import PauliPropagationOperator
 from .symmetry import NoSymmetry
@@ -87,35 +85,6 @@ def _normalize_parameters(parameters: Dict) -> Dict[str, float]:
             )
 
     return normalized
-
-
-def _expectation_parameter_sweeps(obj, parameters):
-    """Prepare independently batched parameter bindings for one circuit or observable."""
-    symbols = obj.parameter_symbols
-    dimensions = {}
-    for symbol in symbols:
-        match = re.fullmatch(r"(.+)\[(\d+)\]", symbol)
-        name = match.group(1) if match else symbol
-        dimension = int(match.group(2)) + 1 if match else 1
-        dimensions[name] = max(dimensions.get(name, 0), dimension)
-
-    arrays = {}
-    for name in sorted(dimensions):
-        if name not in parameters:
-            raise ValueError(f"Parameter '{name}' not found in provided parameter values.")
-        arrays[name] = adjust_features(parameters[name], dimensions[name])[0]
-    shape = tuple(len(array) for array in arrays.values() if len(array) != 1)
-    bindings = []
-    for rows in product(*arrays.values()):
-        values = dict(zip(arrays, rows))
-        binding = {}
-        for symbol in symbols:
-            match = re.fullmatch(r"(.+)\[(\d+)\]", symbol)
-            name = match.group(1) if match else symbol
-            index = int(match.group(2)) if match else 0
-            binding[symbol] = float(values[name][index])
-        bindings.append(binding)
-    return bindings, shape
 
 
 def _evaluate_symbolic_expression(expression, parameters: Dict[str, float]) -> float:
@@ -311,27 +280,29 @@ class PauliPropagationExecutor(ExecutorBase):
                     "PauliPropagationExecutor expects PauliPropagationOperator inputs only."
                 )
 
-        circuit_data = [
-            (circ, *_expectation_parameter_sweeps(circ, parameters)) for circ in circuits
+        # Symbols are keyed by name ("theta[0]"), which is what gate binding
+        # and ``assign_parameters`` expect, so the bindings use those keys.
+        circuit_sweeps = [
+            self._parameter_sweep(circ.parameter_symbols, parameters) for circ in circuits
         ]
-        observable_data = []
-        for obs in observables:
-            bindings, shape = _expectation_parameter_sweeps(obs, parameters)
-            bound = [
-                obs.assign_parameters(binding) if obs.is_parametrized else obs
-                for binding in bindings
-            ]
-            observable_data.append((bound, shape))
+        observable_sweeps = [
+            self._parameter_sweep(obs.parameter_symbols, parameters) for obs in observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
 
-        pair_shapes = {
-            (*circuit_shape, *observable_shape)
-            for _, _, circuit_shape in circuit_data
-            for _, observable_shape in observable_data
-        }
-        if len(pair_shapes) > 1:
-            raise ValueError(
-                "All circuit-observable pairs must have matching parameter sweep shapes."
+        circuit_data = [
+            (circ, sweep.bindings(), sweep.shape) for circ, sweep in zip(circuits, circuit_sweeps)
+        ]
+        observable_data = [
+            (
+                [
+                    obs.assign_parameters(binding) if obs.is_parametrized else obs
+                    for binding in sweep.bindings()
+                ],
+                sweep.shape,
             )
+            for obs, sweep in zip(observables, observable_sweeps)
+        ]
 
         bound_observables = [obs for group, _ in observable_data for obs in group]
         tasks = [
@@ -383,11 +354,7 @@ class PauliPropagationExecutor(ExecutorBase):
                 ]
             )
 
-        results = np.asarray(values)
-        if is_single_circuit:
-            results = results[0]
-        if is_single_observable:
-            results = results[0] if is_single_circuit else results[:, 0, ...]
+        results = self._squeeze_list_axes(values, not is_single_circuit, not is_single_observable)
         return float(results) if np.ndim(results) == 0 else results
 
     def _resolved_n_jobs(self) -> int:

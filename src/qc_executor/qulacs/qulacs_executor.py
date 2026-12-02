@@ -246,28 +246,27 @@ class QulacsExecutor(ExecutorBase):
         qulacs_circuits, multiple_circuits = self._preprocess_circuits(circuit)
         qulacs_observables, multiple_observables = self._preprocess_operators(observable)
 
-        def parameter_arrays(obj):
-            arrays = []
-            for name in obj.parameter_names:
-                if name not in parameter_values:
-                    raise ValueError(f"Parameter '{name}' not found in provided parameter values.")
-                arrays.append(
-                    adjust_features(parameter_values[name], obj.parameter_dimensions[name])[0]
-                )
-            return arrays
+        # Compiled circuit functions and ``build_operator`` take positional
+        # values, so both use ``ParameterSweep.arguments``.
+        circuit_sweeps = [
+            self._parameter_sweep(qulacs_circuit.parameters, parameter_values)
+            for qulacs_circuit in qulacs_circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(qulacs_observable.parameters, parameter_values)
+            for qulacs_observable in qulacs_observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
 
-        observable_data = []
-        for qulacs_observable in qulacs_observables:
-            arrays = parameter_arrays(qulacs_observable)
-            rows = list(product(*arrays))
-            shape = tuple(len(array) for array in arrays if len(array) != 1)
-            observable_data.append((qulacs_observable, rows, shape))
+        observable_data = [
+            (qulacs_observable, sweep.arguments(), sweep.shape)
+            for qulacs_observable, sweep in zip(qulacs_observables, observable_sweeps)
+        ]
 
         values = []
-        for qulacs_circuit in qulacs_circuits:
-            arrays = parameter_arrays(qulacs_circuit)
-            circuit_shape = tuple(len(array) for array in arrays if len(array) != 1)
-            rows = list(product(*arrays))
+        for qulacs_circuit, circuit_sweep in zip(qulacs_circuits, circuit_sweeps):
+            circuit_shape = circuit_sweep.shape
+            rows = circuit_sweep.arguments()
             if self._max_workers > 1 and len(rows) >= self._parallel_min_batch_size:
                 qulacs_circuit.get_circuit_func()
                 for worker_observable, _, _ in observable_data:
@@ -321,20 +320,7 @@ class QulacsExecutor(ExecutorBase):
                 ]
             )
 
-        try:
-            values = np.asarray(values)
-        except ValueError as exc:
-            raise ValueError(
-                "All circuit-observable pairs must have matching parameter sweep shapes."
-            ) from exc
-
-        if not multiple_circuits:
-            values = values[0]
-            if not multiple_observables:
-                values = values[0]
-        else:
-            if not multiple_observables:
-                values = values[:, 0, ...]
+        values = self._squeeze_list_axes(values, multiple_circuits, multiple_observables)
 
         return values
 

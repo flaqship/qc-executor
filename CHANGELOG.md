@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and sampling batching are unchanged.
 - Pauli propagation previously flattened circuit and observable lists into one
   axis. Use `.ravel()` to recover the previous circuit-major ordering.
+- **Qulacs and PennyLane: a parameter vector's length is its highest used
+  index plus one**, as it already was for Qiskit and Pauli propagation. For a
+  circuit using only `x[0]` and `x[2]`, expectation values previously took a
+  2-element `x` and fed its second value to `x[2]`; they now take all three
+  values and ignore `x[1]`. Vectors whose elements are all used are
+  unaffected, and derivatives are unchanged.
 - **Validated expectation-value batches.** Parameter values are checked once
   for every backend: ragged, empty, wrongly shaped, non-numeric, complex, NaN
   or infinite values raise a `ValueError` that names the parameter and the

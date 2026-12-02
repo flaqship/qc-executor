@@ -15,6 +15,7 @@ import logging
 from typing import Any
 
 from . import base
+from .base.parameters_base import ParameterBatchWarning
 from .factory import Executor
 from .parameters import Parameter, Parameters
 from .quantum_circuit import QuantumCircuit
@@ -35,6 +36,7 @@ __all__ = [
     "QuantumOperator",
     "Parameter",
     "Parameters",
+    "ParameterBatchWarning",
     *_OPTIONAL_BACKENDS,
 ]
 

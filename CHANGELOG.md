@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and sampling batching are unchanged.
 - Pauli propagation previously flattened circuit and observable lists into one
   axis. Use `.ravel()` to recover the previous circuit-major ordering.
+- **Validated expectation-value batches.** Parameter values are checked once
+  for every backend: ragged, empty, wrongly shaped, non-numeric, complex, NaN
+  or infinite values raise a `ValueError` that names the parameter and the
+  expected shape. A 1-D value for a one-element parameter (`x=[0.1, 0.2]`) is
+  still evaluated as a batch but now emits a `ParameterBatchWarning`; pass
+  `x=[[0.1], [0.2]]` to make the batch explicit.
 
 ## [0.1.0] - 20.08.2026
 

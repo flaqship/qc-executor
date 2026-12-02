@@ -186,9 +186,26 @@ Free parameters are supplied as keyword arguments, either in vector form
    )
 
 Passing a batch of parameter sets — one extra leading axis on a parameter's
-values, e.g. ``x=[[0.1], [0.2], [0.3]]`` — evaluates every set and returns the
-results with a leading batch axis. All batched parameters must agree on the
-batch size.
+values, e.g. ``x=[[0.1], [0.2], [0.3]]`` — evaluates every set. For
+expectation values each batched parameter adds its own result axis (see the
+backend pages); derivatives, statevectors and sampling require all batched
+parameters to agree on the batch size.
+
+A parameter vector with ``n`` elements accepts one set as a 1-D array of
+length ``n`` (or a scalar when ``n`` is 1) and a batch as a 2-D array of shape
+``(batch, n)``. A 1-D array is ambiguous only for ``n == 1``: ``x=[0.1, 0.2]``
+is still read as a batch of two sets, but expectation values emit a
+``ParameterBatchWarning`` asking for the explicit ``x=[[0.1], [0.2]]``. Ragged,
+empty, non-numeric, complex, NaN or infinite values raise a ``ValueError`` that
+names the parameter.
+
+.. code-block:: python
+
+   import warnings
+   from qc_executor import ParameterBatchWarning
+
+   executor.expectation_value(qc, observable, x=[[0.1], [0.2]], p=[0.3])  # explicit
+   warnings.filterwarnings("ignore", category=ParameterBatchWarning)  # opt out
 
 Derivatives with respect to a vector name are ordered by element index and
 come last in the result: for a list of observables the gradient has shape

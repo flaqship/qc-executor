@@ -18,7 +18,7 @@ from qiskit.primitives import (
 )
 from qiskit.quantum_info import SparsePauliOp
 
-from qc_executor import QuantumCircuit
+from qc_executor import ParameterBatchWarning, QuantumCircuit
 from qc_executor.parameters import Parameters
 from qc_executor.qiskit.qiskit_executor import BackendEstimator as BackendEstimatorV2
 from qc_executor.qiskit.qiskit_executor import QiskitExecutor
@@ -318,14 +318,16 @@ class TestQiskitExecutorParameterBatching:
         """A flat list for a 1-dimensional parameter used to be misread as
         one value (arr[p.index] with p.index==0 just picked element 0),
         silently discarding the rest without any error. It is now a batch,
-        exactly as it already is for the PennyLane and Qulacs backends."""
+        exactly as it already is for the PennyLane and Qulacs backends, and
+        a ParameterBatchWarning asks for the explicit (batch, 1) form."""
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("ry", [0, x[0]])])
         operator = QuantumOperator(["Z"], [1.0])
         executor = QiskitExecutor(backend="statevector")
 
         x_values = [0.1, 0.5, 1.0]
-        batched = executor.expectation_value(qc, operator, x=x_values)
+        with pytest.warns(ParameterBatchWarning, match="batch of 3"):
+            batched = executor.expectation_value(qc, operator, x=x_values)
         individually = [executor.expectation_value(qc, operator, x=[v]) for v in x_values]
 
         assert np.shape(batched) == (3,)

@@ -13,7 +13,10 @@ circuit or observable, plus the output shape those evaluations reshape to.
 
 from __future__ import annotations
 
+import os
 import re
+import sys
+import warnings
 from dataclasses import dataclass
 from itertools import product
 from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
@@ -33,6 +36,8 @@ __all__ = [
     "SymbolInfo",
     "parse_symbols",
     "ParameterSweep",
+    "ParameterBatchWarning",
+    "as_parameter_batch",
     "build_parameter_sweep",
     "check_pair_shapes",
     "squeeze_list_axes",
@@ -321,6 +326,114 @@ class ParameterSweep:
         )
 
 
+class ParameterBatchWarning(UserWarning):
+    """A parameter value was read as a batch only implicitly.
+
+    Raised for a one-element parameter given a 1-D value such as
+    ``x=[0.1, 0.3]``, which is evaluated as two parameter sets.  Pass a 2-D
+    ``(batch, 1)`` value such as ``x=[[0.1], [0.3]]`` to state the batch
+    explicitly, or silence the warning with :func:`warnings.filterwarnings`.
+    """
+
+
+#: Directory of the ``qc_executor`` package, used to point warnings at the
+#: first caller outside the package.
+_PACKAGE_DIR = os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _stacklevel_outside_package() -> int:
+    """Return the ``stacklevel`` of the first frame outside ``qc_executor``.
+
+    Counted from the caller of this function, so a warning issued there names
+    the user's line (e.g. the ``expectation_value`` call) whichever backend
+    and call depth led to it.
+    """
+    frame = sys._getframe(1)  # pylint: disable=protected-access
+    level = 1
+    while frame is not None and os.path.normcase(frame.f_code.co_filename).startswith(
+        _PACKAGE_DIR
+    ):
+        frame = frame.f_back
+        level += 1
+    return level
+
+
+def as_parameter_batch(name: str, value: Any, dimension: int) -> np.ndarray:
+    """Validate one parameter vector's value and return it as a batch array.
+
+    Accepted formats, for a vector with ``dimension`` elements:
+
+    * a scalar (only if ``dimension == 1``) - one parameter set;
+    * a 1-D array of length ``dimension`` - one parameter set;
+    * a 2-D array of shape ``(batch, dimension)`` - ``batch`` parameter sets;
+    * a 1-D array of length > 1 when ``dimension == 1`` - one parameter set
+      per element, with a :class:`ParameterBatchWarning` because the batch is
+      only implicit.
+
+    Args:
+        name: The vector name, used in messages.
+        value: The value passed for it.
+        dimension: The vector's dimension (highest used index plus one).
+
+    Returns:
+        A float array of shape ``(batch, dimension)``.
+
+    Raises:
+        ValueError: If the value is ragged, has the wrong shape, is empty,
+            is not real-valued numeric, or contains NaN or infinity.
+
+    Warns:
+        ParameterBatchWarning: For the implicit batch format, the last item
+            above.
+    """
+    expected = (
+        f"expected a scalar, a 1-D array of length 1, or a 2-D array of shape (batch, 1)"
+        if dimension == 1
+        else f"expected a 1-D array of length {dimension} or a 2-D array of shape "
+        f"(batch, {dimension})"
+    )
+    try:
+        shape = np.shape(value)
+    except ValueError as exc:  # ragged nested sequences
+        raise ValueError(f"Parameter '{name}' has rows of different lengths; {expected}.") from exc
+
+    if len(shape) > 2 or (len(shape) == 0 and dimension != 1):
+        raise ValueError(f"Parameter '{name}' has shape {shape}; {expected}.")
+    if len(shape) == 1 and shape[0] == 0:
+        raise ValueError(f"Parameter '{name}' has no values; {expected}.")
+    if len(shape) == 1 and dimension != 1 and shape[0] != dimension:
+        raise ValueError(f"Parameter '{name}' has {shape[0]} values; {expected}.")
+    if len(shape) == 2 and shape[1] != dimension:
+        raise ValueError(f"Parameter '{name}' has shape {shape}; {expected}.")
+
+    # ------------------------------------------------------------------
+    # CRITICAL - ambiguous batch format.  For a one-element vector a 1-D
+    # value cannot say whether it is one set or a batch, and adjust_features
+    # reads it as a batch: x=[0.1, 0.3] behaves like x=[[0.1], [0.3]].  This
+    # is kept for compatibility, but the user is told to be explicit, since
+    # the same spelling means a single set for a vector with two elements.
+    # ------------------------------------------------------------------
+    if len(shape) == 1 and dimension == 1 and shape[0] > 1:
+        warnings.warn(
+            f"Parameter '{name}' has one element, so its 1-D value of length {shape[0]} is "
+            f"read as a batch of {shape[0]} parameter sets. Pass a 2-D array of shape "
+            f"({shape[0]}, 1), e.g. [[v] for v in values], to make the batch explicit.",
+            ParameterBatchWarning,
+            stacklevel=_stacklevel_outside_package(),
+        )
+
+    try:
+        array = adjust_features(value, dimension)[0]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Parameter '{name}' must contain real numbers; could not convert its value "
+            f"({exc})."
+        ) from exc
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"Parameter '{name}' contains NaN or infinite values.")
+    return array
+
+
 def build_parameter_sweep(
     symbols: Iterable[Any], parameter_values: Mapping[str, Any]
 ) -> ParameterSweep:
@@ -336,8 +449,12 @@ def build_parameter_sweep(
         The validated sweep.
 
     Raises:
-        ValueError: If a used vector has no value, or a value has the wrong
-            format for the vector's dimension.
+        ValueError: If a used vector has no value, or a value is malformed;
+            see :func:`as_parameter_batch`.
+
+    Warns:
+        ParameterBatchWarning: If a value is read as a batch only implicitly;
+            see :func:`as_parameter_batch`.
     """
     parsed = parse_symbols(symbols)
     used: Dict[str, set] = {}
@@ -349,7 +466,7 @@ def build_parameter_sweep(
     for name in names:
         if name not in parameter_values:
             raise ValueError(f"Parameter '{name}' not found in provided parameter values.")
-        arrays.append(adjust_features(parameter_values[name], max(used[name]) + 1)[0])
+        arrays.append(as_parameter_batch(name, parameter_values[name], max(used[name]) + 1))
 
     return ParameterSweep(
         symbols=parsed,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import warnings
 from typing import Any, Callable, List, Literal, Tuple
 
 import numpy as np
@@ -17,6 +18,7 @@ from qiskit.quantum_info import Statevector
 from qc_executor.base.circuit_base import QuantumCircuitBase
 from qc_executor.base.executor_base import ExecutorBase
 from qc_executor.base.operator_base import QuantumOperatorBase
+from qc_executor.base.parameters_base import ParameterBatchWarning
 from qc_executor.parameters import Parameter, Parameters
 from qc_executor.qiskit._compat import (
     QISKIT_RUNTIME_AVAILABLE,
@@ -1635,13 +1637,16 @@ class QiskitExecutor(ExecutorBase):
             )
 
         # Main path: every circuit (and every observable) shares one layout,
-        # so a single combined sweep each drives one OpTree evaluation.
-        circuit_sweep = self._parameter_sweep(
-            native_parameters(circuits, "qiskit_circuit"), parameter_values
-        )
-        observable_sweep = self._parameter_sweep(
-            native_parameters(observables, "qiskit_operator"), parameter_values
-        )
+        # so a single combined sweep each drives one OpTree evaluation.  The
+        # per-item sweeps above already warned about the same values.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ParameterBatchWarning)
+            circuit_sweep = self._parameter_sweep(
+                native_parameters(circuits, "qiskit_circuit"), parameter_values
+            )
+            observable_sweep = self._parameter_sweep(
+                native_parameters(observables, "qiskit_operator"), parameter_values
+            )
         circuit_dicts, circuit_shape = circuit_sweep.bindings(), circuit_sweep.shape
         observable_dicts, observable_shape = observable_sweep.bindings(), observable_sweep.shape
         list_shape = ((len(circuits),) if isinstance(circuit, list) else ()) + (

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 
 import numpy as np
 import pytest
 import sympy as sp
 
+import qc_executor
+from qc_executor import Executor, Parameters, QuantumCircuit, QuantumOperator
 from qc_executor.base import ExecutorBase
 from qc_executor.base.parameters_base import (
+    ParameterBatchWarning,
     ParameterSweep,
+    as_parameter_batch,
     build_parameter_sweep,
     check_pair_shapes,
     parse_symbols,
@@ -70,7 +75,7 @@ class TestBuildParameterSweep:
             build_parameter_sweep(["x[0]"], {"p": 1.0})
 
     def test_wrong_dimension_raises(self):
-        with pytest.raises(ValueError, match="Wrong format"):
+        with pytest.raises(ValueError, match=r"Parameter 'x' has shape \(1, 3\)"):
             build_parameter_sweep(["x[0]", "x[1]"], {"x": [[0.1, 0.2, 0.3]]})
 
     def test_is_picklable(self):
@@ -162,3 +167,113 @@ class TestPairShapesAndSqueeze:
         assert sweep.shape == (2,)
         ExecutorBase._check_pair_shapes([sweep], [sweep])
         assert ExecutorBase._squeeze_list_axes([[1.0]], False, False) == 1.0
+
+
+class TestAsParameterBatch:
+    @pytest.mark.parametrize(
+        "value, dimension, expected",
+        [
+            (0.5, 1, [[0.5]]),
+            ([0.5], 1, [[0.5]]),
+            ([[0.1], [0.2]], 1, [[0.1], [0.2]]),
+            ([0.1, 0.2], 2, [[0.1, 0.2]]),
+            ([[0.1, 0.2], [0.3, 0.4]], 2, [[0.1, 0.2], [0.3, 0.4]]),
+            (np.empty((0, 2)), 2, np.empty((0, 2))),
+        ],
+    )
+    def test_explicit_formats_are_accepted_silently(self, value, dimension, expected):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ParameterBatchWarning)
+            result = as_parameter_batch("x", value, dimension)
+        np.testing.assert_array_equal(result, expected)
+        assert result.dtype == np.float64
+
+    def test_implicit_batch_is_accepted_with_a_warning(self):
+        with pytest.warns(ParameterBatchWarning, match=r"Parameter 'x'.*batch of 3.*\(3, 1\)"):
+            result = as_parameter_batch("x", [0.1, 0.2, 0.3], 1)
+        np.testing.assert_array_equal(result, [[0.1], [0.2], [0.3]])
+
+    def test_warning_points_at_the_caller_outside_the_package(self):
+        with pytest.warns(ParameterBatchWarning) as record:
+            as_parameter_batch("x", [0.1, 0.2], 1)
+        assert record[0].filename == __file__
+
+    @pytest.mark.parametrize(
+        "value, dimension, message",
+        [
+            ([[0.1], [0.2, 0.3]], 1, "rows of different lengths"),
+            ([[[0.1]]], 1, r"has shape \(1, 1, 1\)"),
+            (0.5, 2, r"has shape \(\)"),
+            ([0.1, 0.2, 0.3], 2, "has 3 values"),
+            ([[0.1, 0.2, 0.3]], 2, r"has shape \(1, 3\)"),
+            ([], 1, "has no values"),
+            (["a"], 1, "must contain real numbers"),
+            ([1 + 2j], 1, "must contain real numbers"),
+            ([float("nan")], 1, "NaN or infinite"),
+            ([[0.1, float("inf")]], 2, "NaN or infinite"),
+        ],
+    )
+    def test_malformed_values_raise_with_the_parameter_name(self, value, dimension, message):
+        with pytest.raises(ValueError, match=f"Parameter 'x' .*{message}|Parameter 'x' {message}"):
+            as_parameter_batch("x", value, dimension)
+
+    def test_error_states_the_expected_format(self):
+        with pytest.raises(
+            ValueError, match=r"expected a 1-D array of length 2 or .*\(batch, 2\)"
+        ):
+            as_parameter_batch("x", [0.1, 0.2, 0.3], 2)
+
+    def test_warning_is_exported_at_the_top_level(self):
+        assert qc_executor.ParameterBatchWarning is ParameterBatchWarning
+        assert issubclass(ParameterBatchWarning, UserWarning)
+
+
+ALL_BACKENDS = ["pauli_propagation", "qiskit", "pennylane", "qulacs"]
+_BACKEND_DEPENDENCIES = {"qiskit": "qiskit", "pennylane": "pennylane", "qulacs": "qulacs"}
+
+
+@pytest.fixture(scope="module", params=ALL_BACKENDS)
+def any_executor(request):
+    """An executor for every backend whose dependency is installed."""
+    if request.param in _BACKEND_DEPENDENCIES:
+        pytest.importorskip(_BACKEND_DEPENDENCIES[request.param])
+    if request.param == "qiskit":
+        return Executor.create("qiskit", backend="statevector")
+    return Executor.create(request.param)
+
+
+def _one_parameter_problem():
+    x = Parameters("x", 1)
+    circuit = QuantumCircuit(1)
+    circuit.ry(0, x[0])
+    return circuit, QuantumOperator(["Z"], [1.0])
+
+
+class TestBatchInputOnEveryBackend:
+    def test_implicit_batch_warns_once_and_matches_the_explicit_form(self, any_executor):
+        circuit, observable = _one_parameter_problem()
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            implicit = any_executor.expectation_value(circuit, observable, x=[0.1, 0.5])
+        batch_warnings = [w for w in record if issubclass(w.category, ParameterBatchWarning)]
+        assert len(batch_warnings) == 1
+        assert batch_warnings[0].filename == __file__
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ParameterBatchWarning)
+            explicit = any_executor.expectation_value(circuit, observable, x=[[0.1], [0.5]])
+        np.testing.assert_allclose(implicit, explicit, atol=1e-10)
+        np.testing.assert_allclose(explicit, np.cos([0.1, 0.5]), atol=1e-10)
+
+    @pytest.mark.parametrize(
+        "value, message",
+        [
+            ([[0.1], [0.2, 0.3]], "rows of different lengths"),
+            ([float("nan")], "NaN or infinite"),
+            ([[[0.1]]], "has shape"),
+        ],
+    )
+    def test_malformed_batches_raise_with_the_parameter_name(self, any_executor, value, message):
+        circuit, observable = _one_parameter_problem()
+        with pytest.raises(ValueError, match=f"Parameter 'x'.*{message}"):
+            any_executor.expectation_value(circuit, observable, x=value)

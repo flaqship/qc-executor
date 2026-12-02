@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Parallel Qulacs expectation-value batches.** Set `max_workers` when
+- **Parallel Qulacs expectation-value batches.** Set `n_jobs` when
   creating a Qulacs executor to distribute sufficiently large batches across
-  worker processes. Execution is sequential by default; `parallel_min_batch_size`
+  worker processes; as for Pauli propagation, `-1` uses all CPU cores.
+  Execution is sequential by default; `parallel_min_batch_size`
   controls when workers are used. Worker processes limit native threads to
   reduce CPU oversubscription. Small batches may be slower because of worker
   startup costs.

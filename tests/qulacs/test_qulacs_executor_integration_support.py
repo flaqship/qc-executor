@@ -131,7 +131,7 @@ class TestQulacsExecutorExpectationAndStatevector:
         with patch(
             "qc_executor.qulacs.qulacs_executor.ProcessPoolExecutor", wraps=ProcessPoolExecutor
         ) as pool:
-            parallel = QulacsExecutor(max_workers=2, parallel_min_batch_size=2).expectation_value(
+            parallel = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2).expectation_value(
                 qc, op, **values
             )
 
@@ -157,7 +157,7 @@ class TestQulacsExecutorExpectationAndStatevector:
             "coefficient": [[1.0], [2.0], [3.0]],
         }
 
-        result = QulacsExecutor(max_workers=2, parallel_min_batch_size=2).expectation_value(
+        result = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2).expectation_value(
             qc, op, **values
         )
         assert result.shape == (2, 3, 3)
@@ -170,7 +170,7 @@ class TestQulacsExecutorExpectationAndStatevector:
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("ry", [0, x[0]])])
         op = QuantumOperator(["Z"], [1.0])
-        executor = QulacsExecutor(max_workers=2, parallel_min_batch_size=3)
+        executor = QulacsExecutor(n_jobs=2, parallel_min_batch_size=3)
 
         with patch("qc_executor.qulacs.qulacs_executor.ProcessPoolExecutor") as pool:
             result = executor.expectation_value(qc, op, x=[[0.1], [0.5]])
@@ -183,8 +183,9 @@ class TestQulacsExecutorExpectationAndStatevector:
     @pytest.mark.parametrize(
         "name,value",
         [
-            ("max_workers", 0),
-            ("max_workers", True),
+            ("n_jobs", 0),
+            ("n_jobs", -2),
+            ("n_jobs", True),
             ("parallel_min_batch_size", 1),
             ("parallel_min_batch_size", 1.5),
         ],
@@ -192,6 +193,24 @@ class TestQulacsExecutorExpectationAndStatevector:
     def test_invalid_parallel_configuration(self, name, value):
         with pytest.raises(ValueError, match=name):
             QulacsExecutor(**{name: value})
+
+    def test_n_jobs_minus_one_uses_all_cores(self):
+        x = Parameters("x", 1)
+        qc = _build_circuit(1, [("ry", [0, x[0]])])
+        op = QuantumOperator(["Z"], [1.0])
+        executor = QulacsExecutor(n_jobs=-1, parallel_min_batch_size=2)
+
+        with (
+            patch("qc_executor.base.parallel.os.cpu_count", return_value=3),
+            patch(
+                "qc_executor.qulacs.qulacs_executor.ProcessPoolExecutor", wraps=ProcessPoolExecutor
+            ) as pool,
+        ):
+            result = executor.expectation_value(qc, op, x=[[0.1], [0.3], [0.5], [0.7]])
+
+        assert executor.n_jobs == -1
+        assert pool.call_args.kwargs["max_workers"] == 3
+        np.testing.assert_allclose(result, np.cos([0.1, 0.3, 0.5, 0.7]), atol=1e-10)
 
     def test_parallel_worker_limits_native_thread_pools(self):
         from threadpoolctl import threadpool_info
@@ -235,7 +254,7 @@ class TestQulacsExecutorExpectationAndStatevector:
         operators = [QuantumOperator(["Z"], [1.0]), QuantumOperator(["X"], [1.0])]
         values = {"x": [[0.1], [0.5], [1.0]]}
         sequential = QulacsExecutor().expectation_value(circuits, operators, **values)
-        parallel = QulacsExecutor(max_workers=2, parallel_min_batch_size=2).expectation_value(
+        parallel = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2).expectation_value(
             circuits, operators, **values
         )
 
@@ -254,7 +273,7 @@ class TestQulacsExecutorExpectationAndStatevector:
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("reset", [0]), ("ry", [0, x[0]])])
         op = QuantumOperator(["Z"], [1.0])
-        executor = QulacsExecutor(max_workers=2, parallel_min_batch_size=2)
+        executor = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2)
 
         with pytest.raises(NotImplementedError, match="reset"):
             executor.expectation_value(qc, op, x=[[0.1], [0.5]])
@@ -263,7 +282,7 @@ class TestQulacsExecutorExpectationAndStatevector:
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("ry", [0, x[0]])])
         op = QuantumOperator(["Z"], [x[0]])
-        executor = QulacsExecutor(max_workers=2, parallel_min_batch_size=2)
+        executor = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2)
 
         result = executor.expectation_value(qc, op, x=[[0.2], [0.7]])
 

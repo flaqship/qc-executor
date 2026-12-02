@@ -5,7 +5,6 @@ Implements quantum circuit execution using Heisenberg picture (Pauli propagation
 
 from __future__ import annotations
 
-import os
 import re
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -15,6 +14,7 @@ import numpy as np
 import sympy as sp
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
 from .pauli_propagation_circuit import PauliPropagationCircuit
 from .pauli_propagation_operator import PauliPropagationOperator
 from .symmetry import NoSymmetry
@@ -235,9 +235,7 @@ class PauliPropagationExecutor(ExecutorBase):
         self.symmetry_strategy = (
             symmetry_strategy if symmetry_strategy is not None else NoSymmetry()
         )
-        if not isinstance(n_jobs, int) or n_jobs == 0 or n_jobs < -1:
-            raise ValueError(f"n_jobs must be a positive integer or -1, got {n_jobs!r}")
-        self.n_jobs = n_jobs
+        self.n_jobs = validate_n_jobs(n_jobs)
 
         # Statistics tracking
         self.last_truncation_stats: TruncationStats | None = None
@@ -311,7 +309,7 @@ class PauliPropagationExecutor(ExecutorBase):
             for binding in bindings
         ]
         ntasks = len(tasks) * len(bound_observables)
-        if self.n_jobs != 1 and ntasks > 1:
+        if self._resolved_n_jobs() > 1 and ntasks > 1:
             task_args = [
                 (
                     circ,
@@ -359,9 +357,7 @@ class PauliPropagationExecutor(ExecutorBase):
 
     def _resolved_n_jobs(self) -> int:
         """Return the effective worker count (-1 means all CPU cores)."""
-        if self.n_jobs == -1:
-            return os.cpu_count() or 1
-        return self.n_jobs
+        return resolve_n_jobs(self.n_jobs)
 
     def _parallel_expectation_tasks(self, task_args):
         """Evaluate independent expectation tasks in input order."""

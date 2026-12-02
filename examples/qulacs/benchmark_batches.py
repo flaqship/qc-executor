@@ -44,7 +44,7 @@ def main():
         for wire in range(args.qubits - 1):
             circuit.cx(wire, wire + 1)
     observable = QuantumOperator(["Z" * args.qubits], [1.0])
-    executor = Executor.create("qulacs", max_workers=args.workers)
+    executor = Executor.create("qulacs", n_jobs=args.workers)
     if args.grid_size is None:
         values = {"angle": np.linspace(0.0, 1.0, args.batch_size).reshape(-1, 1)}
     else:

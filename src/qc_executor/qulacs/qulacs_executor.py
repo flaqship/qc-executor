@@ -14,6 +14,7 @@ from qulacs import ParametricQuantumCircuit  # pylint: disable=no-name-in-module
 from qulacs import QuantumState  # pylint: disable=no-name-in-module
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
 from ..parameters import Parameter, Parameters
 from ..quantum_circuit import QuantumCircuit
 from ..utils.data_preprocessing import adjust_features, resolve_parameter_batch_size, to_tuple
@@ -78,8 +79,8 @@ class QulacsExecutor(ExecutorBase):
         cache_dir (str, optional): Directory for caching.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
-        max_workers (int): Maximum worker processes for expectation batches.
-            Defaults to 1 (sequential execution).
+        n_jobs (int): Number of worker processes for expectation-value
+            batches. 1 (default) runs serially; -1 uses all CPU cores.
         parallel_min_batch_size (int): Minimum circuit parameter combinations
             required to use worker processes. Defaults to 16.
     """
@@ -96,19 +97,17 @@ class QulacsExecutor(ExecutorBase):
         caching: bool | None = None,
         cache_dir: str = "cache",
         max_cache_size: int | None = 4096,
-        max_workers: int = 1,
+        n_jobs: int = 1,
         parallel_min_batch_size: int = 16,
     ):
 
-        if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
-            raise ValueError("max_workers must be a positive integer.")
+        self.n_jobs = validate_n_jobs(n_jobs)
         if (
             not isinstance(parallel_min_batch_size, int)
             or isinstance(parallel_min_batch_size, bool)
             or parallel_min_batch_size < 2
         ):
             raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
-        self._max_workers = max_workers
         self._parallel_min_batch_size = parallel_min_batch_size
 
         super().__init__(
@@ -267,11 +266,12 @@ class QulacsExecutor(ExecutorBase):
         for qulacs_circuit, circuit_sweep in zip(qulacs_circuits, circuit_sweeps):
             circuit_shape = circuit_sweep.shape
             rows = circuit_sweep.arguments()
-            if self._max_workers > 1 and len(rows) >= self._parallel_min_batch_size:
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
                 qulacs_circuit.get_circuit_func()
                 for worker_observable, _, _ in observable_data:
                     worker_observable._ensure_compiled()  # pylint: disable=protected-access
-                worker_count = min(self._max_workers, len(rows))
+                worker_count = min(n_jobs, len(rows))
                 chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
                 chunks = [
                     rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)

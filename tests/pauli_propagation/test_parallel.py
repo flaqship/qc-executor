@@ -56,7 +56,7 @@ class TestNJobsValidation:
     def test_minus_one_allowed(self):
         assert PauliPropagationExecutor(n_jobs=-1).n_jobs == -1
 
-    @pytest.mark.parametrize("bad", [0, -2, 1.5, "2"])
+    @pytest.mark.parametrize("bad", [0, -2, 1.5, "2", True])
     def test_invalid_rejected(self, bad):
         with pytest.raises(ValueError, match="n_jobs"):
             PauliPropagationExecutor(n_jobs=bad)

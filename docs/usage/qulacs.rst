@@ -63,8 +63,11 @@ Configuration
 -------------
 
 ``QulacsExecutor`` is a local simulator. In addition to common executor
-options, it accepts ``max_workers`` (default 1) and
+options, it accepts ``n_jobs`` (default 1) and
 ``parallel_min_batch_size`` (default 16) for expectation-value batches.
+``n_jobs`` has the same meaning as for the Pauli propagation executor: ``1``
+runs sequentially, a positive number sets the worker processes, and ``-1``
+uses all logical CPUs.
 With more than one worker and enough circuit parameter combinations, Qulacs
 evaluates chunks in spawned processes. Each worker limits supported native
 thread pools to one thread. Sampling, statevector and derivative methods do
@@ -91,7 +94,7 @@ when evaluating one circuit and one observable.
     p_values = [[0.2], [0.4], [0.6]]
     x_values = [[0.1], [0.3], [0.5]]
 
-    executor = Executor.create("qulacs", max_workers=2, parallel_min_batch_size=2)
+    executor = Executor.create("qulacs", n_jobs=2, parallel_min_batch_size=2)
     result = executor.expectation_value(circuit, observable, p=p_values, x=x_values)
     print(result.shape)  # (3, 3): rows are p, columns are x
     for p_index, p_value in enumerate(p_values):
@@ -100,7 +103,7 @@ when evaluating one circuit and one observable.
 
 Process pools are created for each eligible circuit execution, so small
 workloads may be slower. Each worker has its own statevector and backend
-objects, increasing memory use. Limit ``max_workers`` to the CPUs and memory
+objects, increasing memory use. Limit ``n_jobs`` to the CPUs and memory
 available to the application, especially when running several trials at once.
 When using spawned workers from a Python script, put the calling code under
 ``if __name__ == "__main__":``. Qulacs expectations are analytic, so the

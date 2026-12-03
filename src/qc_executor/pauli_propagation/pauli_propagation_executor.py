@@ -5,16 +5,17 @@ Implements quantum circuit execution using Heisenberg picture (Pauli propagation
 
 from __future__ import annotations
 
-import os
 import re
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from typing import TYPE_CHECKING, Any, Dict, List, overload
 
 import numpy as np
 import sympy as sp
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
 from .pauli_propagation_circuit import PauliPropagationCircuit
 from .pauli_propagation_operator import PauliPropagationOperator
 from .symmetry import NoSymmetry
@@ -26,6 +27,20 @@ from .utils.pauli_types import PauliSum
 from .utils.propagation import batch_propagate
 from .utils.state_overlap import overlap_with_zero
 from .utils.truncation import TruncationStats, truncate_combined
+
+_STATEVECTOR_WORKER = {}
+
+
+def _initialize_statevector_worker(circuit):
+    _STATEVECTOR_WORKER["circuit"] = circuit
+    _STATEVECTOR_WORKER["executor"] = PauliPropagationExecutor()
+
+
+def _statevector_worker_chunk(bindings):
+    executor = _STATEVECTOR_WORKER["executor"]
+    circuit = _STATEVECTOR_WORKER["circuit"]
+    return [executor._simulate_statevector(circuit, row) for row in bindings]
+
 
 if TYPE_CHECKING:
     from .symmetry import SymmetryStrategy
@@ -63,7 +78,7 @@ def _normalize_parameters(parameters: Dict) -> Dict[str, float]:
     normalized = {}
 
     for name, value in parameters.items():
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, np.ndarray)):
             # Convert list format: x=[0.1, 0.2] -> {"x[0]": 0.1, "x[1]": 0.2}
             for idx, v in enumerate(value):
                 if not isinstance(v, (int, float, np.number)):
@@ -195,9 +210,10 @@ class PauliPropagationExecutor(ExecutorBase):
         truncate_threshold: Coefficient threshold for automatic truncation (None = no truncation)
         max_weight: Maximum Pauli weight for truncation (None = no weight limit)
         symmetry_strategy: Strategy for Pauli symmetry merging (None = no merging)
-        n_jobs: Number of worker processes for independent expectation-value
-            evaluations (multiple circuits x observables, parameter-shift
-            gradients). 1 (default) runs serially; -1 uses all CPU cores.
+        n_jobs: Number of worker processes for independent statevector and expectation-value
+            evaluations (including parameter batches, multiple circuits and
+            observables, and parameter-shift gradients). 1 (default) runs
+            serially; -1 uses all CPU cores.
             Process startup on Windows (spawn) costs roughly 100 ms per
             worker plus import time, so parallelism pays off only for
             workloads with many or expensive independent evaluations.
@@ -219,6 +235,7 @@ class PauliPropagationExecutor(ExecutorBase):
         max_weight: int | None = None,
         symmetry_strategy: SymmetryStrategy | None = None,
         n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
     ):
         super().__init__(
             shots=shots,
@@ -234,9 +251,14 @@ class PauliPropagationExecutor(ExecutorBase):
         self.symmetry_strategy = (
             symmetry_strategy if symmetry_strategy is not None else NoSymmetry()
         )
-        if not isinstance(n_jobs, int) or n_jobs == 0 or n_jobs < -1:
-            raise ValueError(f"n_jobs must be a positive integer or -1, got {n_jobs!r}")
-        self.n_jobs = n_jobs
+        self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
 
         # Statistics tracking
         self.last_truncation_stats: TruncationStats | None = None
@@ -261,6 +283,7 @@ class PauliPropagationExecutor(ExecutorBase):
         observable,
         **parameters,
     ) -> float | np.ndarray:
+        """Evaluate every Cartesian parameter combination for each circuit and observable."""
         is_single_circuit = not isinstance(circuit, list)
         is_single_observable = not isinstance(observable, list)
 
@@ -278,54 +301,89 @@ class PauliPropagationExecutor(ExecutorBase):
                     "PauliPropagationExecutor expects PauliPropagationOperator inputs only."
                 )
 
-        # Normalize parameters once (from list format x=[0.1] to indexed x[0]=0.1)
-        normalized_params = _normalize_parameters(parameters)
+        # Symbols are keyed by name ("theta[0]"), which is what gate binding
+        # and ``assign_parameters`` expect, so the bindings use those keys.
+        circuit_sweeps = [
+            self._parameter_sweep(circ.parameter_symbols, parameters) for circ in circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(obs.parameter_symbols, parameters) for obs in observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
 
-        ntasks = len(circuits) * len(observables)
-        if self.n_jobs != 1 and ntasks > 1:
-            outcomes = self._parallel_expectations(circuits, observables, normalized_params)
-        else:
-            outcomes = []
-            for circ in circuits:
-                outcomes.extend(
-                    self._batch_expectations_for_circuit(circ, observables, normalized_params)
+        circuit_data = [
+            (circ, sweep.bindings(), sweep.shape) for circ, sweep in zip(circuits, circuit_sweeps)
+        ]
+        observable_data = [
+            (
+                [
+                    obs.assign_parameters(binding) if obs.is_parametrized else obs
+                    for binding in sweep.bindings()
+                ],
+                sweep.shape,
+            )
+            for obs, sweep in zip(observables, observable_sweeps)
+        ]
+
+        bound_observables = [obs for group, _ in observable_data for obs in group]
+        tasks = [
+            (circ, bound_observables, binding)
+            for circ, bindings, _ in circuit_data
+            for binding in bindings
+        ]
+        ntasks = len(tasks) * len(bound_observables)
+        if self._resolved_n_jobs() > 1 and ntasks > 1:
+            task_args = [
+                (
+                    circ,
+                    obs,
+                    binding,
+                    self.truncate_threshold,
+                    self.max_weight,
+                    self.symmetry_strategy,
                 )
+                for circ, group, binding in tasks
+                for obs in group
+            ]
+            outcomes = self._parallel_expectation_tasks(task_args)
+        else:
+            outcomes = [
+                outcome
+                for circ, group, binding in tasks
+                for outcome in self._batch_expectations_for_circuit(circ, group, binding)
+            ]
 
         do_truncate = self.truncate_threshold is not None or self.max_weight is not None
         if do_truncate and outcomes:
             # Same semantics as computing pair-by-pair: keep the last stats
             self.last_truncation_stats = outcomes[-1][1]
 
-        results = [value for value, _ in outcomes]
+        cursor = 0
+        values = []
+        for _, bindings, circuit_shape in circuit_data:
+            circuit_values = [[] for _ in observables]
+            for _ in bindings:
+                for index, (group, _) in enumerate(observable_data):
+                    circuit_values[index].extend(
+                        value.real for value, _ in outcomes[cursor : cursor + len(group)]
+                    )
+                    cursor += len(group)
+            values.append(
+                [
+                    np.asarray(result).reshape((*circuit_shape, *shape))
+                    for result, (_, shape) in zip(circuit_values, observable_data)
+                ]
+            )
 
-        if is_single_circuit and is_single_observable:
-            return float(results[0].real)
-        return np.array([r.real for r in results])
+        results = self._squeeze_list_axes(values, not is_single_circuit, not is_single_observable)
+        return float(results) if np.ndim(results) == 0 else results
 
     def _resolved_n_jobs(self) -> int:
         """Return the effective worker count (-1 means all CPU cores)."""
-        if self.n_jobs == -1:
-            return os.cpu_count() or 1
-        return self.n_jobs
+        return resolve_n_jobs(self.n_jobs)
 
-    def _parallel_expectations(self, circuits, observables, normalized_params):
-        """Evaluate all circuit x observable pairs in worker processes.
-
-        Task order (and therefore result order) is circuit-major, matching
-        the serial path.
-        """
-        task_args = [
-            (
-                circ,
-                obs,
-                normalized_params,
-                self.truncate_threshold,
-                self.max_weight,
-                self.symmetry_strategy,
-            )
-            for circ in circuits
-            for obs in observables
-        ]
+    def _parallel_expectation_tasks(self, task_args):
+        """Evaluate independent expectation tasks in input order."""
         max_workers = min(self._resolved_n_jobs(), len(task_args))
         chunksize = max(1, len(task_args) // (4 * max_workers))
         # Per-call pool: simpler lifecycle than a cached pool and safe with
@@ -488,7 +546,7 @@ class PauliPropagationExecutor(ExecutorBase):
         # Build a mapping from base parameter names to their values
         param_mapping = {}
         for key, value in parameter_values.items():
-            if isinstance(value, (list, tuple)):
+            if isinstance(value, (list, tuple, np.ndarray)):
                 param_mapping[key] = value
             else:
                 param_mapping[key] = [value]
@@ -947,9 +1005,8 @@ class PauliPropagationExecutor(ExecutorBase):
 
         Accepts both the library's QuantumCircuit wrapper and raw Qiskit types.
 
-        Note: This implementation uses Qiskit's statevector simulator as a fallback
-        since extracting full complex amplitudes from Pauli propagation alone
-        requires additional phase information that is non-trivial to obtain.
+        This uses the backend's NumPy statevector simulator rather than
+        reconstructing amplitudes from Pauli propagation.
 
         WARNING: Exponentially expensive for large qubit counts.
 
@@ -981,7 +1038,29 @@ class PauliPropagationExecutor(ExecutorBase):
                     RuntimeWarning,
                 )
 
-            statevectors.append(self._simulate_statevector(circ, parameters))
+            bindings = self._parameter_sweep(circ.parameter_symbols, parameters).bindings()
+            n_jobs = self._resolved_n_jobs()
+            if n_jobs > 1 and len(bindings) >= self._parallel_min_batch_size:
+                worker_count = min(n_jobs, len(bindings))
+                chunk_size = max(1, (len(bindings) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    bindings[start : start + chunk_size]
+                    for start in range(0, len(bindings), chunk_size)
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_statevector_worker,
+                    initargs=(circ,),
+                ) as pool:
+                    values = [
+                        state
+                        for chunk in pool.map(_statevector_worker_chunk, chunks)
+                        for state in chunk
+                    ]
+            else:
+                values = [self._simulate_statevector(circ, binding) for binding in bindings]
+            statevectors.append(values[0] if len(values) == 1 else np.asarray(values))
 
         return statevectors[0] if is_single else statevectors
 

@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Parallel Qulacs expectation-value and statevector batches.** Set `n_jobs` when
+  creating a Qulacs executor to distribute sufficiently large batches across
+  worker processes; as for Pauli propagation, `-1` uses all CPU cores.
+  Execution is sequential by default; `parallel_min_batch_size`
+  controls when workers are used. Worker processes limit native threads to
+  reduce CPU oversubscription. Small batches may be slower because of worker
+  startup costs.
+- **More efficient batched expectation values.** PennyLane and Qiskit use
+  backend-native batching for compatible parameter sets. Performance and
+  parallel execution depend on the selected device or primitive.
+- **Pauli-propagation parameter batches.** Evaluate parameter sweeps in one
+  call; set `n_jobs` to distribute independent evaluations across processes.
+  Small batches may be faster with the default sequential setting.
+- **Parallel statevector batches on PennyLane, Qiskit and Pauli propagation.**
+  Set `n_jobs` and optionally `parallel_min_batch_size` to use spawned workers.
+  Qiskit statevectors are simulated locally, not on hardware; PennyLane devices
+  must be serializable. Pauli propagation uses an exponentially sized NumPy
+  statevector. Limit native BLAS/OpenMP threads externally when necessary.
+
+### Changed
+
+- **Breaking: expectation-value parameter sweeps return one axis per sweep.**
+  PennyLane, Qiskit, Qulacs and Pauli propagation evaluate every combination of
+  independently batched parameters. For example, two `p` values and three `x`
+  values produce a `(2, 3)` array. Axes follow circuit parameter names, then
+  observable parameter names; circuit and observable lists add leading axes.
+- Qiskit previously paired batched parameters by row. For two equally sized
+  sweeps, the former paired results correspond to the diagonal of the new
+  result array. PennyLane and Qulacs previously flattened multiple circuit
+  sweeps; for a single circuit and observable, `.ravel()` recovers their former
+  flat order when only circuit parameters are swept. Derivative and sampling
+  batching are unchanged.
+- Pauli propagation previously flattened circuit and observable lists into one
+  axis. Use `.ravel()` to recover the previous circuit-major ordering.
+- **Qulacs and PennyLane: a parameter vector's length is its highest used
+  index plus one**, as it already was for Qiskit and Pauli propagation. For a
+  circuit using only `x[0]` and `x[2]`, expectation values previously took a
+  2-element `x` and fed its second value to `x[2]`; they now take all three
+  values and ignore `x[1]`. Vectors whose elements are all used are
+  unaffected, and derivatives are unchanged.
+- **Validated expectation-value batches.** Parameter values are checked once
+  for every backend: ragged, empty, wrongly shaped, non-numeric, complex, NaN
+  or infinite values raise a `ValueError` that names the parameter and the
+  expected shape. A 1-D value for a one-element parameter (`x=[0.1, 0.2]`) is
+  still evaluated as a batch but now emits a `ParameterBatchWarning`; pass
+  `x=[[0.1], [0.2]]` to make the batch explicit.
+
 ## [0.1.0] - 20.08.2026
 
 Initial release.
@@ -292,6 +343,3 @@ rather than translated again.
   SymPy 1.8 does not import on Python 3.12 or later.
 - **Minimum PennyLane version is now 0.42.3**, up from 0.34.0. Earlier releases
   do not cap `autoray`, and a fresh install pulls an `autoray` they cannot import.
-
-
-## [Unreleased]

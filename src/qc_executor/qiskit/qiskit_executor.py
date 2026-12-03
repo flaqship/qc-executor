@@ -20,8 +20,8 @@ from qiskit.quantum_info import Statevector
 from qc_executor.base.circuit_base import QuantumCircuitBase
 from qc_executor.base.executor_base import ExecutorBase
 from qc_executor.base.operator_base import QuantumOperatorBase
-from qc_executor.base.parameters_base import ParameterBatchWarning
 from qc_executor.base.parallel import resolve_n_jobs, validate_n_jobs
+from qc_executor.base.parameters_base import ParameterBatchWarning
 from qc_executor.parameters import Parameter, Parameters
 from qc_executor.qiskit._compat import (
     QISKIT_RUNTIME_AVAILABLE,

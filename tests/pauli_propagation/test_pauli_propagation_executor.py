@@ -1,7 +1,7 @@
 """Tests for PauliPropagationExecutor (strict native API)."""
 
-from typing import Dict
 from concurrent.futures import ProcessPoolExecutor
+from typing import Dict
 from unittest.mock import patch
 
 import numpy as np
@@ -289,6 +289,11 @@ class TestParameterNormalization:
         np.testing.assert_allclose(
             result, PauliPropagationExecutor().statevector(circuit, x=[[0.1], [0.5]])
         )
+
+    @pytest.mark.parametrize("threshold", [1, 1.5, True])
+    def test_invalid_statevector_parallel_threshold(self, threshold):
+        with pytest.raises(ValueError, match="parallel_min_batch_size"):
+            PauliPropagationExecutor(parallel_min_batch_size=threshold)
 
     def test_sample_with_list_parameters(self):
         """Test sampling with list parameters."""

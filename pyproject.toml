@@ -160,6 +160,9 @@ defining-attr-methods = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.coverage.run]
+concurrency = ["multiprocessing"]
+
 [tool.coverage.report]
 exclude_lines = [
     "pragma: no cover",

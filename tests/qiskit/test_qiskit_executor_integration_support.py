@@ -422,6 +422,11 @@ class TestQiskitExecutorParameterBatching:
         pool.assert_not_called()
         np.testing.assert_allclose(result, QiskitExecutor().statevector(qc, x=[[0.1], [0.5]]))
 
+    @pytest.mark.parametrize("threshold", [1, 1.5, True])
+    def test_invalid_statevector_parallel_threshold(self, threshold):
+        with pytest.raises(ValueError, match="parallel_min_batch_size"):
+            QiskitExecutor(parallel_min_batch_size=threshold)
+
     def test_sample_batch_of_parameter_sets(self):
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("rx", [0, x[0]])])

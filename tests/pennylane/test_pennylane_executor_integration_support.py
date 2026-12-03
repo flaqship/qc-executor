@@ -315,6 +315,11 @@ class TestPennylaneStatevector:
         pool.assert_not_called()
         np.testing.assert_allclose(result, PennyLaneExecutor().statevector(qc, x=[[0.1], [0.5]]))
 
+    @pytest.mark.parametrize("threshold", [1, 1.5, True])
+    def test_invalid_statevector_parallel_threshold(self, threshold):
+        with pytest.raises(ValueError, match="parallel_min_batch_size"):
+            PennyLaneExecutor(parallel_min_batch_size=threshold)
+
 
 class TestPennylaneDerivatives:
     """Test suite for PennyLane executor derivatives."""

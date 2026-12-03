@@ -4,6 +4,7 @@ Merged in with ``integration-support``; the tests both branches share live in
 ``test_qiskit_executor.py``, which is kept exactly as on ``integration-support-ir``.
 """
 
+from concurrent.futures import ProcessPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -302,6 +303,16 @@ class TestQiskitExecutorParameterBatching:
         assert len(run.call_args.args[0]) == 1
         np.testing.assert_allclose(result, [1.0, -1.0], atol=0.05)
 
+    def test_expectation_value_batch_with_shots_matches_analytic_values(self):
+        x = Parameters("x", 1)
+        circuit = _build_circuit(1, [("ry", [0, x[0]])])
+        operator = QuantumOperator(["Z"], [1.0])
+        angles = np.array([0.3, 0.9, 1.8])
+        executor = QiskitExecutor(backend="aer", shots=20000, seed=3)
+
+        result = executor.expectation_value(circuit, operator, x=angles[:, None])
+        np.testing.assert_allclose(result, np.cos(angles), atol=0.04)
+
     @pytest.mark.parametrize("results", [[], [SimpleNamespace(data=SimpleNamespace(evs=[1.0]))]])
     def test_expectation_value_batch_rejects_malformed_primitive_results(self, results):
         x = Parameters("x", 1)
@@ -387,6 +398,29 @@ class TestQiskitExecutorParameterBatching:
 
         assert batched.shape == (3, 2)
         assert np.allclose(batched, individually, atol=1e-10)
+
+    def test_statevector_parallel_matches_serial(self):
+        x = Parameters("x", 1)
+        p = Parameters("p", 1)
+        qc = _build_circuit(2, [("rx", [0, x[0]]), ("ry", [1, p[0]])])
+        values = {"x": [[0.1], [0.5], [1.0]], "p": [0.4]}
+        expected = QiskitExecutor().statevector(qc, **values)
+        with patch(
+            "qc_executor.qiskit.qiskit_executor.ProcessPoolExecutor",
+            wraps=ProcessPoolExecutor,
+        ) as pool:
+            result = QiskitExecutor(n_jobs=2, parallel_min_batch_size=2).statevector(qc, **values)
+        assert pool.call_count == 1
+        np.testing.assert_allclose(result, expected, atol=1e-10)
+
+    def test_statevector_parallel_threshold(self):
+        x = Parameters("x", 1)
+        qc = _build_circuit(1, [("ry", [0, x[0]])])
+        executor = QiskitExecutor(n_jobs=2, parallel_min_batch_size=3)
+        with patch("qc_executor.qiskit.qiskit_executor.ProcessPoolExecutor") as pool:
+            result = executor.statevector(qc, x=[[0.1], [0.5]])
+        pool.assert_not_called()
+        np.testing.assert_allclose(result, QiskitExecutor().statevector(qc, x=[[0.1], [0.5]]))
 
     def test_sample_batch_of_parameter_sets(self):
         x = Parameters("x", 1)

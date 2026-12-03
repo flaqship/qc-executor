@@ -65,6 +65,16 @@ Basic usage
    executor.statevector(qiskit_circuit, x=[0.8], p=[0.5])
    executor.sample(qiskit_circuit, x=[0.8], p=[0.5])
 
+Parallel statevectors
+---------------------
+
+``QiskitExecutor(n_jobs=2)`` distributes statevector batches of at least 16
+parameter combinations across spawned processes. Override the threshold with
+``parallel_min_batch_size`` (minimum 2). This method computes statevectors
+locally, even if a remote backend is configured; it does not parallelize QPU
+jobs or expectation-value primitives. Use a main guard in scripts, limit
+native BLAS/OpenMP threads if needed, and benchmark startup costs.
+
 Batched expectation values
 --------------------------
 

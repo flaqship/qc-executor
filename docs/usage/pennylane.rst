@@ -59,6 +59,16 @@ Basic usage
    Executor.create("pennylane").statevector(pennylane_circuit, x=[0.8], p=[0.5])
    executor.sample(pennylane_circuit, x=[0.8], p=[0.5])
 
+Parallel statevectors
+---------------------
+
+``PennyLaneExecutor(n_jobs=2)`` evaluates statevector batches with spawned
+processes when at least 16 parameter combinations are supplied. Override the
+threshold with ``parallel_min_batch_size`` (minimum 2). The device and circuit
+must be serializable. Small batches can be slower due to startup costs. Use a
+main guard in scripts and limit native BLAS/OpenMP threads if necessary.
+This setting does not parallelize shot-based execution.
+
 Batched expectation values
 --------------------------
 

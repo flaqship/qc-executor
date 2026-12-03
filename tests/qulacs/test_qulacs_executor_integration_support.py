@@ -314,6 +314,33 @@ class TestQulacsExecutorExpectationAndStatevector:
         assert batched.shape == (3, 2)
         assert np.allclose(batched, individually, atol=1e-10)
 
+    def test_statevector_parallel_matches_sequential(self):
+        x = Parameters("x", 1)
+        p = Parameters("p", 1)
+        qc = _build_circuit(2, [("rx", [0, x[0]]), ("ry", [1, p[0]])])
+        values = {"x": [[0.1], [0.5], [1.0]], "p": [0.4]}
+        expected = QulacsExecutor().statevector(qc, **values)
+
+        with patch(
+            "qc_executor.qulacs.qulacs_executor.ProcessPoolExecutor", wraps=ProcessPoolExecutor
+        ) as pool:
+            result = QulacsExecutor(n_jobs=2, parallel_min_batch_size=2).statevector(qc, **values)
+
+        assert pool.call_count == 1
+        assert pool.call_args.kwargs["max_workers"] == 2
+        assert result.shape == (3, 4)
+        np.testing.assert_allclose(result, expected, atol=1e-10)
+
+    def test_statevector_parallel_threshold(self):
+        x = Parameters("x", 1)
+        qc = _build_circuit(1, [("rx", [0, x[0]])])
+        with patch("qc_executor.qulacs.qulacs_executor.ProcessPoolExecutor") as pool:
+            result = QulacsExecutor(n_jobs=2, parallel_min_batch_size=3).statevector(
+                qc, x=[[0.1], [0.5]]
+            )
+        pool.assert_not_called()
+        assert result.shape == (2, 2)
+
 
 class TestQulacsExecutorDerivatives:
     def test_derivatives_batch_of_parameter_sets_single_todo(self):

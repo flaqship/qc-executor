@@ -1,6 +1,8 @@
 """Tests for PauliPropagationExecutor (strict native API)."""
 
 from typing import Dict
+from concurrent.futures import ProcessPoolExecutor
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -259,6 +261,34 @@ class TestParameterNormalization:
         result = executor.statevector(circuit, theta=[0.0])
         assert isinstance(result, np.ndarray)
         assert len(result) == 2
+
+    def test_statevector_batch_parallel_matches_serial(self):
+        x = Parameters("x", 1)
+        p = Parameters("p", 1)
+        circuit = PauliPropagationCircuit(2)
+        circuit.rx(0, x[0])
+        circuit.ry(1, p[0])
+        values = {"x": [[0.1], [0.5], [1.0]], "p": [0.4]}
+        expected = PauliPropagationExecutor().statevector(circuit, **values)
+        with patch.object(ppe, "ProcessPoolExecutor", wraps=ProcessPoolExecutor) as pool:
+            result = PauliPropagationExecutor(n_jobs=2, parallel_min_batch_size=2).statevector(
+                circuit, **values
+            )
+        assert pool.call_count == 1
+        assert result.shape == (3, 4)
+        np.testing.assert_allclose(result, expected, atol=1e-10)
+
+    def test_statevector_parallel_threshold(self):
+        x = Parameters("x", 1)
+        circuit = PauliPropagationCircuit(1)
+        circuit.ry(0, x[0])
+        executor = PauliPropagationExecutor(n_jobs=2, parallel_min_batch_size=3)
+        with patch.object(ppe, "ProcessPoolExecutor") as pool:
+            result = executor.statevector(circuit, x=[[0.1], [0.5]])
+        pool.assert_not_called()
+        np.testing.assert_allclose(
+            result, PauliPropagationExecutor().statevector(circuit, x=[[0.1], [0.5]])
+        )
 
     def test_sample_with_list_parameters(self):
         """Test sampling with list parameters."""

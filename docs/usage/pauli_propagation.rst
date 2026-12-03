@@ -96,6 +96,12 @@ script, place the calling code under ``if __name__ == "__main__":``.
 Expectation values are analytic; sampling and derivative parameter batching
 retain their existing behavior.
 
+Statevector batches also use spawned workers when ``n_jobs`` resolves to more
+than one and the batch has at least 16 combinations. The threshold can be
+changed with ``parallel_min_batch_size`` (minimum 2). Statevectors are
+computed by a NumPy simulator and require memory exponential in the number of
+qubits. Limit native BLAS/OpenMP threads externally if needed.
+
 Previously, multiple circuits and observables returned a flat array in
 circuit-major order. Call ``result.ravel()`` to recover that ordering.
 

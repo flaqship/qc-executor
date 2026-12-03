@@ -67,6 +67,15 @@ def _evaluate_qulacs_worker_chunk(rows):
     )
 
 
+def _evaluate_qulacs_statevector_chunk(rows):
+    results = []
+    for row in rows:
+        state = QuantumState(_WORKER_CONTEXT["num_qubits"])
+        _WORKER_CONTEXT["circuit_func"](*row).update_quantum_state(state)
+        results.append(np.asarray(state.get_vector()))
+    return results
+
+
 class QulacsExecutor(ExecutorBase):
     """Qulacs backend executor implementation.
 
@@ -79,7 +88,7 @@ class QulacsExecutor(ExecutorBase):
         cache_dir (str, optional): Directory for caching.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
-        n_jobs (int): Number of worker processes for expectation-value
+        n_jobs (int): Number of worker processes for expectation-value and statevector
             batches. 1 (default) runs serially; -1 uses all CPU cores.
         parallel_min_batch_size (int): Minimum circuit parameter combinations
             required to use worker processes. Defaults to 16.
@@ -712,16 +721,41 @@ class QulacsExecutor(ExecutorBase):
                 multiple_circuit_parameters.append(multiple_params)
                 circuit_parameters_dimension.append(qulacs_circuit.parameter_dimensions[param])
 
-            circuit_parameter_tuples = product(*circuit_parameters)
+            rows = list(product(*circuit_parameters))
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
+                # Compile in the parent so unsupported circuits fail before starting workers.
+                qulacs_circuit.get_circuit_func()
+                worker_count = min(n_jobs, len(rows))
+                chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)
+                ]
+                circuit_data = (
+                    qulacs_circuit.num_qubits,
+                    qulacs_circuit.num_clbits,
+                    qulacs_circuit.ir,
+                )
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_qulacs_worker,
+                    initargs=(circuit_data, []),
+                ) as pool:
+                    raw_vectors = [
+                        vector
+                        for chunk in pool.map(_evaluate_qulacs_statevector_chunk, chunks)
+                        for vector in chunk
+                    ]
+            else:
+                raw_vectors = []
+                for cp in rows:
+                    state = QuantumState(qulacs_circuit.num_qubits)
+                    qulacs_circuit.get_circuit_func()(*cp).update_quantum_state(state)
+                    raw_vectors.append(np.asarray(state.get_vector()))
 
-            for cp in circuit_parameter_tuples:
-                qulacs_circuit_object = qulacs_circuit.get_circuit_func()(*cp)
-                state = QuantumState(qulacs_circuit.num_qubits)
-                qulacs_circuit_object.update_quantum_state(state)
-
-                state_vector = np.array(state.get_vector())
-                indices = reverse_bits_array(len(state_vector), qulacs_circuit.num_qubits)
-                circuit_values.append(state_vector[indices])
+            indices = reverse_bits_array(2**qulacs_circuit.num_qubits, qulacs_circuit.num_qubits)
+            circuit_values = [state_vector[indices] for state_vector in raw_vectors]
             state_vectors.append(circuit_values)
 
         state_vectors = np.array(state_vectors)

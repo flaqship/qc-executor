@@ -6,7 +6,9 @@ import copy
 import re
 import warnings
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from itertools import product
+from multiprocessing import get_context
 from typing import List, cast, overload
 
 import numpy as np
@@ -18,6 +20,7 @@ from pennylane.devices import Device
 from qc_executor.parameters import Parameter, Parameters
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
 from ..base.parameters_base import ParameterSweep
 from ..quantum_circuit import QuantumCircuit
 from ..utils.data_preprocessing import adjust_features, resolve_parameter_batch_size, to_tuple
@@ -27,6 +30,32 @@ from .pennylane_operator import PennyLaneObservableBatch, PennyLaneOperator
 # PennyLane 0.44 deprecated the ``argnum`` keyword of ``qml.jacobian`` in
 # favor of ``argnums``; 0.45 removed it.
 _JACOBIAN_ARG_KEYWORD = "argnums" if Version(qml.__version__) >= Version("0.44.0") else "argnum"
+
+_STATEVECTOR_WORKER = {}
+
+
+def _initialize_statevector_worker(device, circuit, num_qubits):
+    _STATEVECTOR_WORKER.update(device=device, circuit=circuit, num_qubits=num_qubits)
+
+
+def _pennylane_statevector_rows(device, circuit, num_qubits, rows):
+    @qml.qnode(device)
+    def circuit_func(*args):
+        circuit.build_pennylane_circuit()(*args)
+        for wire in range(num_qubits):
+            qml.Identity(wire)
+        return qml.state()
+
+    return [np.asarray(circuit_func(*row)) for row in rows]
+
+
+def _pennylane_statevector_chunk(rows):
+    return _pennylane_statevector_rows(
+        _STATEVECTOR_WORKER["device"],
+        _STATEVECTOR_WORKER["circuit"],
+        _STATEVECTOR_WORKER["num_qubits"],
+        rows,
+    )
 
 
 def _remove_brackets(s: str) -> str:
@@ -55,6 +84,10 @@ class PennyLaneExecutor(ExecutorBase):
         cache_dir (str): Directory for caching. Defaults to ``"cache"``.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
+        n_jobs (int): Worker processes for statevector batches; ``1`` runs
+            sequentially and ``-1`` uses all detected CPUs. Devices and circuits
+            must be serializable when multiprocessing is enabled.
+        parallel_min_batch_size (int): Minimum statevector batch size for workers.
         **kwargs: Keyword arguments forwarded to :func:`pennylane.device`
             (only when *backend* is a ``str``).  Typical keys are ``config``
             and ``custom_decomps``.
@@ -85,6 +118,8 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = ...,
         cache_dir: str = ...,
         max_cache_size: int | None = ...,
+        n_jobs: int = ...,
+        parallel_min_batch_size: int = ...,
         **kwargs,
     ) -> None: ...
 
@@ -100,6 +135,8 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = ...,
         cache_dir: str = ...,
         max_cache_size: int | None = ...,
+        n_jobs: int = ...,
+        parallel_min_batch_size: int = ...,
     ) -> None: ...
 
     def __init__(  # pylint: disable=keyword-arg-before-vararg
@@ -113,9 +150,19 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = None,
         cache_dir: str = "cache",
         max_cache_size: int | None = 4096,
+        n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
         **kwargs,
     ):
 
+        self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
         if "device" in kwargs:
             raise TypeError(
                 "'device' is not a supported argument. Use 'backend' for backend specification."
@@ -722,20 +769,29 @@ class PennyLaneExecutor(ExecutorBase):
                 )
                 circuit_parameters.append(param_values)
 
-            circuit_parameter_tuples = product(*circuit_parameters)
-
-            @qml.qnode(self._device)
-            def circuit_func(  # pylint: disable=function-redefined
-                *args, _circ=pennylane_circuit, _num_qubits=num_qubits
-            ):
-                _circ.build_pennylane_circuit()(*args)
-                # Ensure all circuit wires are part of the tape even for empty circuits.
-                for wire in range(_num_qubits):
-                    qml.Identity(wire)
-                return qml.state()
-
-            for cp in circuit_parameter_tuples:
-                circuit_values.append(np.array(circuit_func(*cp)))
+            rows = list(product(*circuit_parameters))
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
+                worker_count = min(n_jobs, len(rows))
+                chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_statevector_worker,
+                    initargs=(self._device, pennylane_circuit, num_qubits),
+                ) as pool:
+                    circuit_values = [
+                        state
+                        for chunk in pool.map(_pennylane_statevector_chunk, chunks)
+                        for state in chunk
+                    ]
+            else:
+                circuit_values = _pennylane_statevector_rows(
+                    self._device, pennylane_circuit, num_qubits, rows
+                )
             state_vectors.append(circuit_values)
 
         state_vectors = np.array(state_vectors)

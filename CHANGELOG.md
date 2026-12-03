@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Parallel Qulacs expectation-value batches.** Set `n_jobs` when
+- **Parallel Qulacs expectation-value and statevector batches.** Set `n_jobs` when
   creating a Qulacs executor to distribute sufficiently large batches across
   worker processes; as for Pauli propagation, `-1` uses all CPU cores.
   Execution is sequential by default; `parallel_min_batch_size`
@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pauli-propagation parameter batches.** Evaluate parameter sweeps in one
   call; set `n_jobs` to distribute independent evaluations across processes.
   Small batches may be faster with the default sequential setting.
+- **Parallel statevector batches on PennyLane, Qiskit and Pauli propagation.**
+  Set `n_jobs` and optionally `parallel_min_batch_size` to use spawned workers.
+  Qiskit statevectors are simulated locally, not on hardware; PennyLane devices
+  must be serializable. Pauli propagation uses an exponentially sized NumPy
+  statevector. Limit native BLAS/OpenMP threads externally when necessary.
 
 ### Changed
 
@@ -34,8 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sweeps, the former paired results correspond to the diagonal of the new
   result array. PennyLane and Qulacs previously flattened multiple circuit
   sweeps; for a single circuit and observable, `.ravel()` recovers their former
-  flat order when only circuit parameters are swept. Derivative, statevector
-  and sampling batching are unchanged.
+  flat order when only circuit parameters are swept. Derivative and sampling
+  batching are unchanged.
 - Pauli propagation previously flattened circuit and observable lists into one
   axis. Use `.ravel()` to recover the previous circuit-major ordering.
 - **Qulacs and PennyLane: a parameter vector's length is its highest used

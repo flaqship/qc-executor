@@ -5,6 +5,8 @@ from __future__ import annotations
 import itertools
 import logging
 import warnings
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from typing import Any, Callable, List, Literal, Tuple
 
 import numpy as np
@@ -19,6 +21,7 @@ from qc_executor.base.circuit_base import QuantumCircuitBase
 from qc_executor.base.executor_base import ExecutorBase
 from qc_executor.base.operator_base import QuantumOperatorBase
 from qc_executor.base.parameters_base import ParameterBatchWarning
+from qc_executor.base.parallel import resolve_n_jobs, validate_n_jobs
 from qc_executor.parameters import Parameter, Parameters
 from qc_executor.qiskit._compat import (
     QISKIT_RUNTIME_AVAILABLE,
@@ -157,6 +160,27 @@ def _reverse_qubit_ordering(statevector: np.ndarray) -> np.ndarray:
     n = int(np.log2(len(statevector)))
     perm = [int(format(i, f"0{n}b")[::-1], 2) for i in range(len(statevector))]
     return statevector[perm]
+
+
+_STATEVECTOR_CIRCUIT = None
+
+
+def _initialize_statevector_worker(circuit):
+    global _STATEVECTOR_CIRCUIT  # pylint: disable=global-statement
+    _STATEVECTOR_CIRCUIT = circuit
+
+
+def _qiskit_statevector_rows(circuit, rows):
+    values = []
+    for bindings in rows:
+        params = {p: bindings[p] for p in circuit.parameters if p in bindings}
+        bound = circuit.assign_parameters(params) if params else circuit
+        values.append(_reverse_qubit_ordering(Statevector(bound).data))
+    return values
+
+
+def _qiskit_statevector_chunk(rows):
+    return _qiskit_statevector_rows(_STATEVECTOR_CIRCUIT, rows)
 
 
 def _reverse_bitstring(bitstring: str) -> str:
@@ -580,6 +604,9 @@ class QiskitExecutor(ExecutorBase):
         cache_dir (str, optional): Directory for caching.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
+        n_jobs (int): Local statevector worker processes; ``1`` runs
+            sequentially and ``-1`` uses all detected CPUs.
+        parallel_min_batch_size (int): Minimum statevector batch size for workers.
         execution_mode (str, optional): ``"job"`` (default), ``"session"``, or
             ``"batch"``.  Only relevant for real IBM Quantum backends.
             Use ``"session"`` for iterative algorithms (VQE, QAOA) and
@@ -628,7 +655,17 @@ class QiskitExecutor(ExecutorBase):
         execution_mode: Literal["job", "session", "batch"] = "job",
         options: dict | None = None,
         primitive_wrapper: Callable[[Any, str], Any] | None = None,
+        n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
     ):
+        self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
         super().__init__(
             shots=shots,
             seed=seed,
@@ -1995,11 +2032,29 @@ class QiskitExecutor(ExecutorBase):
 
         statevectors = []
         for circ in raw_circuits:
-            per_circuit = []
-            for d in circuit_dicts:
-                params_to_bind = {p: d[p] for p in circ.parameters if p in d}
-                bound_circ = circ.assign_parameters(params_to_bind) if params_to_bind else circ
-                per_circuit.append(_reverse_qubit_ordering(Statevector(bound_circ).data))
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(circuit_dicts) >= self._parallel_min_batch_size:
+                worker_count = min(n_jobs, len(circuit_dicts))
+                chunk_size = max(
+                    1, (len(circuit_dicts) + worker_count * 4 - 1) // (worker_count * 4)
+                )
+                chunks = [
+                    circuit_dicts[start : start + chunk_size]
+                    for start in range(0, len(circuit_dicts), chunk_size)
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_statevector_worker,
+                    initargs=(circ,),
+                ) as pool:
+                    per_circuit = [
+                        state
+                        for chunk in pool.map(_qiskit_statevector_chunk, chunks)
+                        for state in chunk
+                    ]
+            else:
+                per_circuit = _qiskit_statevector_rows(circ, circuit_dicts)
             statevectors.append(per_circuit)
 
         # Shape at this point: (n_circuits, n_parameter_sets, statevector_dim).

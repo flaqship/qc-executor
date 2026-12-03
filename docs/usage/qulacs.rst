@@ -64,14 +64,14 @@ Configuration
 
 ``QulacsExecutor`` is a local simulator. In addition to common executor
 options, it accepts ``n_jobs`` (default 1) and
-``parallel_min_batch_size`` (default 16) for expectation-value batches.
+``parallel_min_batch_size`` (default 16) for expectation-value and statevector batches.
 ``n_jobs`` has the same meaning as for the Pauli propagation executor: ``1``
 runs sequentially, a positive number sets the worker processes, and ``-1``
 uses all logical CPUs.
 With more than one worker and enough circuit parameter combinations, Qulacs
 evaluates chunks in spawned processes. Each worker limits supported native
-thread pools to one thread. Sampling, statevector and derivative methods do
-not use this process pool.
+thread pools to one thread. Derivative methods do not use this process pool.
+Sampling executes a statevector first and therefore uses the statevector path.
 
 Batched expectation values
 --------------------------

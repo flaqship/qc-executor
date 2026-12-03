@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from typing import TYPE_CHECKING, Any, Dict, List, overload
 
 import numpy as np
@@ -26,6 +27,20 @@ from .utils.pauli_types import PauliSum
 from .utils.propagation import batch_propagate
 from .utils.state_overlap import overlap_with_zero
 from .utils.truncation import TruncationStats, truncate_combined
+
+_STATEVECTOR_WORKER = {}
+
+
+def _initialize_statevector_worker(circuit):
+    _STATEVECTOR_WORKER["circuit"] = circuit
+    _STATEVECTOR_WORKER["executor"] = PauliPropagationExecutor()
+
+
+def _statevector_worker_chunk(bindings):
+    executor = _STATEVECTOR_WORKER["executor"]
+    circuit = _STATEVECTOR_WORKER["circuit"]
+    return [executor._simulate_statevector(circuit, row) for row in bindings]
+
 
 if TYPE_CHECKING:
     from .symmetry import SymmetryStrategy
@@ -63,7 +78,7 @@ def _normalize_parameters(parameters: Dict) -> Dict[str, float]:
     normalized = {}
 
     for name, value in parameters.items():
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, np.ndarray)):
             # Convert list format: x=[0.1, 0.2] -> {"x[0]": 0.1, "x[1]": 0.2}
             for idx, v in enumerate(value):
                 if not isinstance(v, (int, float, np.number)):
@@ -195,7 +210,7 @@ class PauliPropagationExecutor(ExecutorBase):
         truncate_threshold: Coefficient threshold for automatic truncation (None = no truncation)
         max_weight: Maximum Pauli weight for truncation (None = no weight limit)
         symmetry_strategy: Strategy for Pauli symmetry merging (None = no merging)
-        n_jobs: Number of worker processes for independent expectation-value
+        n_jobs: Number of worker processes for independent statevector and expectation-value
             evaluations (including parameter batches, multiple circuits and
             observables, and parameter-shift gradients). 1 (default) runs
             serially; -1 uses all CPU cores.
@@ -220,6 +235,7 @@ class PauliPropagationExecutor(ExecutorBase):
         max_weight: int | None = None,
         symmetry_strategy: SymmetryStrategy | None = None,
         n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
     ):
         super().__init__(
             shots=shots,
@@ -236,6 +252,13 @@ class PauliPropagationExecutor(ExecutorBase):
             symmetry_strategy if symmetry_strategy is not None else NoSymmetry()
         )
         self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
 
         # Statistics tracking
         self.last_truncation_stats: TruncationStats | None = None
@@ -523,7 +546,7 @@ class PauliPropagationExecutor(ExecutorBase):
         # Build a mapping from base parameter names to their values
         param_mapping = {}
         for key, value in parameter_values.items():
-            if isinstance(value, (list, tuple)):
+            if isinstance(value, (list, tuple, np.ndarray)):
                 param_mapping[key] = value
             else:
                 param_mapping[key] = [value]
@@ -982,9 +1005,8 @@ class PauliPropagationExecutor(ExecutorBase):
 
         Accepts both the library's QuantumCircuit wrapper and raw Qiskit types.
 
-        Note: This implementation uses Qiskit's statevector simulator as a fallback
-        since extracting full complex amplitudes from Pauli propagation alone
-        requires additional phase information that is non-trivial to obtain.
+        This uses the backend's NumPy statevector simulator rather than
+        reconstructing amplitudes from Pauli propagation.
 
         WARNING: Exponentially expensive for large qubit counts.
 
@@ -1016,7 +1038,29 @@ class PauliPropagationExecutor(ExecutorBase):
                     RuntimeWarning,
                 )
 
-            statevectors.append(self._simulate_statevector(circ, parameters))
+            bindings = self._parameter_sweep(circ.parameter_symbols, parameters).bindings()
+            n_jobs = self._resolved_n_jobs()
+            if n_jobs > 1 and len(bindings) >= self._parallel_min_batch_size:
+                worker_count = min(n_jobs, len(bindings))
+                chunk_size = max(1, (len(bindings) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    bindings[start : start + chunk_size]
+                    for start in range(0, len(bindings), chunk_size)
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_statevector_worker,
+                    initargs=(circ,),
+                ) as pool:
+                    values = [
+                        state
+                        for chunk in pool.map(_statevector_worker_chunk, chunks)
+                        for state in chunk
+                    ]
+            else:
+                values = [self._simulate_statevector(circ, binding) for binding in bindings]
+            statevectors.append(values[0] if len(values) == 1 else np.asarray(values))
 
         return statevectors[0] if is_single else statevectors
 

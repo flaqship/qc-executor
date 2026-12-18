@@ -1477,6 +1477,9 @@ class QiskitExecutor(ExecutorBase):
         circuit and the observable - must agree on the batch size (see
         :func:`resolve_parameter_batch_size`).
 
+        Batched parameters are evaluated as a Cartesian product, matching
+        the behavior of other backends (PennyLane, Qulacs, Pauli propagation).
+
         Args:
             circuit: The quantum circuit(s)
             observable: The quantum observable(s)
@@ -1532,29 +1535,46 @@ class QiskitExecutor(ExecutorBase):
         }
         batch_size = resolve_parameter_batch_size(arr.shape[0] for arr in value_arrays.values())
 
-        def _row(name: str, batch_index: int) -> np.ndarray:
-            arr = value_arrays[name]
-            return arr[batch_index] if arr.shape[0] > 1 else arr[0]
+        # Create Cartesian product of all batches, matching other backends.
+        # Sort parameter names for consistent ordering across backends.
+        sorted_names = sorted(value_arrays.keys())
+        sorted_arrays = [value_arrays[name] for name in sorted_names]
 
-        def _build_param_dict(qiskit_objects, batch_index: int) -> dict:
+        def _build_param_dict_from_row(qiskit_objects, row: Tuple[np.ndarray, ...]) -> dict:
+            """Build parameter dict from one row of the Cartesian product."""
             param_dict = {}
+            name_to_values = dict(zip(sorted_names, row))
             for qobj in qiskit_objects:
                 for p in qobj.parameters:
                     name = _param_name(p)
-                    if name not in value_arrays:
+                    if name not in name_to_values:
                         continue
-                    row = _row(name, batch_index)
-                    param_dict[p] = row[p.index] if hasattr(p, "index") else row[0]
+                    values = name_to_values[name]
+                    param_dict[p] = values[p.index] if hasattr(p, "index") else values[0]
             return param_dict
 
         if batch_size == 1:
-            circuit_dict = _build_param_dict(circuits, 0)
-            observable_dict = _build_param_dict(observables, 0) if observables else {}
+            circuit_dict = _build_param_dict_from_row(
+                circuits, tuple(arr[0] for arr in sorted_arrays)
+            )
+            observable_dict = (
+                _build_param_dict_from_row(observables, tuple(arr[0] for arr in sorted_arrays))
+                if observables
+                else {}
+            )
             return circuit_dict, observable_dict
 
-        circuit_dicts = [_build_param_dict(circuits, i) for i in range(batch_size)]
+        # Generate all combinations using Cartesian product
+        circuit_dicts = [
+            _build_param_dict_from_row(circuits, row) for row in itertools.product(*sorted_arrays)
+        ]
         observable_dicts = (
-            [_build_param_dict(observables, i) for i in range(batch_size)] if observables else {}
+            [
+                _build_param_dict_from_row(observables, row)
+                for row in itertools.product(*sorted_arrays)
+            ]
+            if observables
+            else {}
         )
         return circuit_dicts, observable_dicts
 

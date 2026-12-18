@@ -35,12 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independently batched parameters. For example, two `p` values and three `x`
   values produce a `(2, 3)` array. Axes follow circuit parameter names, then
   observable parameter names; circuit and observable lists add leading axes.
-- Qiskit previously paired batched parameters by row. For two equally sized
-  sweeps, the former paired results correspond to the diagonal of the new
-  result array. PennyLane and Qulacs previously flattened multiple circuit
-  sweeps; for a single circuit and observable, `.ravel()` recovers their former
-  flat order when only circuit parameters are swept. Derivative and sampling
-  batching are unchanged.
+- Qiskit previously paired batched parameters by row for both expectation values
+  and statevector evaluations. For two equally sized sweeps, the former paired
+  results correspond to the diagonal of the new result array. This fix applies
+  to both `expectation_value()` and `statevector()` methods. PennyLane and
+  Qulacs previously flattened multiple circuit sweeps; for a single circuit and
+  observable, `.ravel()` recovers their former flat order when only circuit
+  parameters are swept. Derivative and sampling batching are unchanged.
 - Pauli propagation previously flattened circuit and observable lists into one
   axis. Use `.ravel()` to recover the previous circuit-major ordering.
 - **Qulacs and PennyLane: a parameter vector's length is its highest used

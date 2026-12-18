@@ -427,6 +427,51 @@ class TestQiskitExecutorParameterBatching:
         with pytest.raises(ValueError, match="parallel_min_batch_size"):
             QiskitExecutor(parallel_min_batch_size=threshold)
 
+    def test_statevector_cartesian_product_of_batches(self):
+        """Batched statevector evaluations form a Cartesian product, matching other backends."""
+        x = Parameters("x", 1)
+        p = Parameters("p", 1)
+        qc = _build_circuit(1, [("ry", [0, x[0]]), ("rx", [0, p[0]])])
+        executor = QiskitExecutor(backend="statevector")
+
+        x_values = [[0.1], [0.2]]  # batch of 2
+        p_values = [[0.3], [0.4]]  # batch of 2
+        # Cartesian product should give 2 * 2 = 4 statevectors
+        # Sorted by parameter name: "p" comes before "x", so p is outer loop
+        result = executor.statevector(qc, x=x_values, p=p_values)
+        assert result.shape == (4, 2)
+
+        # Verify each combination is computed correctly.
+        # Order: sorted names, so p iterates outer (slower), x iterates inner (faster)
+        expected = np.array(
+            [
+                executor.statevector(qc, x=[0.1], p=[0.3]),
+                executor.statevector(qc, x=[0.2], p=[0.3]),
+                executor.statevector(qc, x=[0.1], p=[0.4]),
+                executor.statevector(qc, x=[0.2], p=[0.4]),
+            ]
+        )
+        np.testing.assert_allclose(result, expected, atol=1e-10)
+
+    def test_statevector_cartesian_product_parallel_matches_serial(self):
+        """Parallel execution of Cartesian product batches matches serial."""
+        x = Parameters("x", 1)
+        p = Parameters("p", 1)
+        qc = _build_circuit(2, [("ry", [0, x[0]]), ("rx", [1, p[0]])])
+
+        x_values = [[0.1], [0.2]]  # batch of 2
+        p_values = [[0.3], [0.4]]  # batch of 2
+        # Cartesian product: 2 * 2 = 4 statevectors
+
+        serial = QiskitExecutor(backend="statevector").statevector(qc, x=x_values, p=p_values)
+        parallel = QiskitExecutor(
+            backend="statevector", n_jobs=2, parallel_min_batch_size=2
+        ).statevector(qc, x=x_values, p=p_values)
+
+        assert serial.shape == (4, 4)
+        assert parallel.shape == (4, 4)
+        np.testing.assert_allclose(serial, parallel, atol=1e-10)
+
     def test_sample_batch_of_parameter_sets(self):
         x = Parameters("x", 1)
         qc = _build_circuit(1, [("rx", [0, x[0]])])

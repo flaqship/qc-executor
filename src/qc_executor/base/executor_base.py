@@ -6,14 +6,20 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from typing import Any, Dict, List, overload
+from typing import Any, Dict, Iterable, List, Mapping, overload
 
 import numpy as np
 
 from .circuit_base import QuantumCircuitBase
 from .gate_set import OpCode
 from .operator_base import QuantumOperatorBase
-from .parameters_base import normalize_values
+from .parameters_base import (
+    ParameterSweep,
+    build_parameter_sweep,
+    check_pair_shapes,
+    normalize_values,
+    squeeze_list_axes,
+)
 
 #: Non-unitary opcodes that make a statevector ill defined.  Both collapse the
 #: state randomly, so the "statevector" would be one sample from a mixture.
@@ -251,6 +257,45 @@ class ExecutorBase(ABC):
             Dictionary with normalized parameters using vector keys.
         """
         return normalize_values(**parameters)
+
+    # ========================================================================
+    # Batched parameter sweeps
+    # ========================================================================
+    #
+    # Building blocks for ``_expectation_value`` implementations; see
+    # :mod:`~qc_executor.base.parameters_base`.  A backend passes its own
+    # symbol objects and gets back the validated parameter combinations in
+    # the form it consumes (bindings, positional or stacked arguments), so
+    # input handling and the output shape contract are the same everywhere.
+
+    @staticmethod
+    def _parameter_sweep(
+        symbols: Iterable[Any], parameter_values: Mapping[str, Any]
+    ) -> ParameterSweep:
+        """Build the parameter sweep for one circuit or observable.
+
+        Args:
+            symbols: The object's parameter symbols in the backend's own
+                type; each ``str()`` must be ``"name[i]"`` or ``"name"``.
+            parameter_values: Values in vector form, as normalized by
+                :meth:`expectation_value`.
+
+        Returns:
+            The sweep, see :class:`~qc_executor.base.parameters_base.ParameterSweep`.
+        """
+        return build_parameter_sweep(symbols, parameter_values)
+
+    @staticmethod
+    def _check_pair_shapes(
+        circuit_sweeps: Iterable[ParameterSweep], observable_sweeps: Iterable[ParameterSweep]
+    ) -> None:
+        """Raise if two circuit-observable pairs would yield differently shaped values."""
+        check_pair_shapes(circuit_sweeps, observable_sweeps)
+
+    @staticmethod
+    def _squeeze_list_axes(values: Any, multiple_circuits: bool, multiple_observables: bool):
+        """Drop the circuit/observable list axes of values the caller passed singly."""
+        return squeeze_list_axes(values, multiple_circuits, multiple_observables)
 
     # ========================================================================
     # Input coercion

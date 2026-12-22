@@ -6,7 +6,9 @@ import copy
 import re
 import warnings
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from itertools import product
+from multiprocessing import get_context
 from typing import List, cast, overload
 
 import numpy as np
@@ -18,6 +20,8 @@ from pennylane.devices import Device
 from qc_executor.parameters import Parameter, Parameters
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
+from ..base.parameters_base import ParameterSweep
 from ..quantum_circuit import QuantumCircuit
 from ..utils.data_preprocessing import adjust_features, resolve_parameter_batch_size, to_tuple
 from .pennylane_circuit import PennyLaneCircuit
@@ -26,6 +30,32 @@ from .pennylane_operator import PennyLaneObservableBatch, PennyLaneOperator
 # PennyLane 0.44 deprecated the ``argnum`` keyword of ``qml.jacobian`` in
 # favor of ``argnums``; 0.45 removed it.
 _JACOBIAN_ARG_KEYWORD = "argnums" if Version(qml.__version__) >= Version("0.44.0") else "argnum"
+
+_STATEVECTOR_WORKER = {}
+
+
+def _initialize_statevector_worker(device, circuit, num_qubits):
+    _STATEVECTOR_WORKER.update(device=device, circuit=circuit, num_qubits=num_qubits)
+
+
+def _pennylane_statevector_rows(device, circuit, num_qubits, rows):
+    @qml.qnode(device)
+    def circuit_func(*args):
+        circuit.build_pennylane_circuit()(*args)
+        for wire in range(num_qubits):
+            qml.Identity(wire)
+        return qml.state()
+
+    return [np.asarray(circuit_func(*row)) for row in rows]
+
+
+def _pennylane_statevector_chunk(rows):
+    return _pennylane_statevector_rows(
+        _STATEVECTOR_WORKER["device"],
+        _STATEVECTOR_WORKER["circuit"],
+        _STATEVECTOR_WORKER["num_qubits"],
+        rows,
+    )
 
 
 def _remove_brackets(s: str) -> str:
@@ -54,6 +84,10 @@ class PennyLaneExecutor(ExecutorBase):
         cache_dir (str): Directory for caching. Defaults to ``"cache"``.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
+        n_jobs (int): Worker processes for statevector batches; ``1`` runs
+            sequentially and ``-1`` uses all detected CPUs. Devices and circuits
+            must be serializable when multiprocessing is enabled.
+        parallel_min_batch_size (int): Minimum statevector batch size for workers.
         **kwargs: Keyword arguments forwarded to :func:`pennylane.device`
             (only when *backend* is a ``str``).  Typical keys are ``config``
             and ``custom_decomps``.
@@ -84,6 +118,8 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = ...,
         cache_dir: str = ...,
         max_cache_size: int | None = ...,
+        n_jobs: int = ...,
+        parallel_min_batch_size: int = ...,
         **kwargs,
     ) -> None: ...
 
@@ -99,6 +135,8 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = ...,
         cache_dir: str = ...,
         max_cache_size: int | None = ...,
+        n_jobs: int = ...,
+        parallel_min_batch_size: int = ...,
     ) -> None: ...
 
     def __init__(  # pylint: disable=keyword-arg-before-vararg
@@ -112,9 +150,19 @@ class PennyLaneExecutor(ExecutorBase):
         caching: bool | None = None,
         cache_dir: str = "cache",
         max_cache_size: int | None = 4096,
+        n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
         **kwargs,
     ):
 
+        self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
         if "device" in kwargs:
             raise TypeError(
                 "'device' is not a supported argument. Use 'backend' for backend specification."
@@ -316,36 +364,26 @@ class PennyLaneExecutor(ExecutorBase):
 
         return pennylane_operators, multiple_operators
 
-    def _collect_circuit_params(self, pennylane_circuit, parameter_values):
-        """Collect parameter arrays for a single PennyLane circuit."""
-        circuit_parameters = []
-        for param in pennylane_circuit.parameter_names:
-            if param not in parameter_values:
-                raise ValueError(f"Parameter '{param}' not found in provided parameter values.")
-            param_values, _ = adjust_features(
-                parameter_values[param], pennylane_circuit.parameter_dimensions[param]
-            )
-            circuit_parameters.append(param_values)
-        return circuit_parameters
-
     def _run_circuit_obs_pairs(
-        self, pennylane_circuit, pennylane_observables, circuit_parameter_tuples, parameter_values
-    ):
-        """Run all circuit–observable combinations and return the values list."""
-        circuit_values = []
-        for pennylane_obs in pennylane_observables:
-            observable_parameters = []
-            for param in pennylane_obs.parameter_names:
-                if param not in parameter_values:
-                    raise ValueError(
-                        f"Parameter '{param}' not found in provided parameter values."
-                    )
-                param_values, _ = adjust_features(
-                    parameter_values[param], pennylane_obs.parameter_dimensions[param]
-                )
-                observable_parameters.append(param_values)
+        self,
+        pennylane_circuit: PennyLaneCircuit,
+        circuit_sweep: ParameterSweep,
+        pennylane_observables: List[PennyLaneOperator],
+        observable_sweeps: List[ParameterSweep],
+    ) -> List[np.ndarray]:
+        """Run one circuit against every observable over all parameter combinations.
 
-            observable_parameter_tuples = list(product(*observable_parameters))
+        The circuit's parameter combinations are broadcast natively, one
+        QNode call per observable parameter combination.
+
+        Returns:
+            One array per observable, shaped ``(circuit_sweep.size,
+            observable_sweep.size)``.
+        """
+        batched_circuit_parameters = circuit_sweep.stacked_arguments()
+        circuit_values = []
+        for pennylane_obs, observable_sweep in zip(pennylane_observables, observable_sweeps):
+            observable_parameter_tuples = observable_sweep.arguments()
 
             @qml.qnode(self._device)
             def circuit_func(  # pylint: disable=function-redefined
@@ -358,11 +396,19 @@ class PennyLaneExecutor(ExecutorBase):
             # than relying on whatever the device was constructed with.
             circuit_func = qml.set_shots(circuit_func, shots=self._shots)
 
+            if not circuit_sweep.size or not observable_parameter_tuples:
+                circuit_values.append(np.empty((circuit_sweep.size, observable_sweep.size)))
+                continue
+
             observable_values = []
-            for cp in circuit_parameter_tuples:
-                cp_values = [circuit_func(*cp, *op) for op in observable_parameter_tuples]
-                observable_values.append(cp_values)
-            circuit_values.append(observable_values)
+            for op in observable_parameter_tuples:
+                batch_values = np.asarray(circuit_func(*batched_circuit_parameters, *op))
+                observable_values.append(batch_values.reshape(-1))
+            circuit_values.append(
+                np.stack(observable_values, axis=-1).reshape(
+                    circuit_sweep.size, observable_sweep.size
+                )
+            )
         return circuit_values
 
     def _expectation_value(
@@ -379,7 +425,9 @@ class PennyLaneExecutor(ExecutorBase):
             observable (QuantumOperatorBase): The quantum observable.
 
         Returns:
-            float: The expectation value.
+            float | np.ndarray: A scalar or an array with leading circuit and
+                observable list axes followed by one axis for each parameter
+                sweep, in circuit then observable parameter-name order.
         """
 
         pennylane_circuits, multiple_circuits = self._preprocess_circuits(circuit)
@@ -387,34 +435,31 @@ class PennyLaneExecutor(ExecutorBase):
         num_qubits = pennylane_circuits[0].num_qubits
         self._validate_device_wires(num_qubits)
 
+        circuit_sweeps = [
+            self._parameter_sweep(pennylane_circuit.parameters, parameter_values)
+            for pennylane_circuit in pennylane_circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(pennylane_obs.parameters, parameter_values)
+            for pennylane_obs in pennylane_observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
+
         values = []
-
-        for pennylane_circuit in pennylane_circuits:
-            circuit_parameters = self._collect_circuit_params(pennylane_circuit, parameter_values)
-            circuit_parameter_tuples = list(product(*circuit_parameters))
+        for pennylane_circuit, circuit_sweep in zip(pennylane_circuits, circuit_sweeps):
             circuit_values = self._run_circuit_obs_pairs(
-                pennylane_circuit,
-                pennylane_observables,
-                circuit_parameter_tuples,
-                parameter_values,
+                pennylane_circuit, circuit_sweep, pennylane_observables, observable_sweeps
             )
-            values.append(circuit_values)
+            values.append(
+                [
+                    observable_values.reshape((*circuit_sweep.shape, *observable_sweep.shape))
+                    for observable_values, observable_sweep in zip(
+                        circuit_values, observable_sweeps
+                    )
+                ]
+            )
 
-        values = np.array(values)
-        if values.shape[-1] == 1:
-            values = values[..., 0]
-        if values.shape[-1] == 1:
-            values = values[..., 0]
-
-        if not multiple_circuits:
-            values = values[0]
-            if not multiple_observables:
-                values = values[0]
-        else:
-            if not multiple_observables:
-                values = values[:, 0, ...]
-
-        return values
+        return self._squeeze_list_axes(values, multiple_circuits, multiple_observables)
 
     @staticmethod
     def _build_argnum_dict(pennylane_circuit, pennylane_observable):
@@ -724,20 +769,29 @@ class PennyLaneExecutor(ExecutorBase):
                 )
                 circuit_parameters.append(param_values)
 
-            circuit_parameter_tuples = product(*circuit_parameters)
-
-            @qml.qnode(self._device)
-            def circuit_func(  # pylint: disable=function-redefined
-                *args, _circ=pennylane_circuit, _num_qubits=num_qubits
-            ):
-                _circ.build_pennylane_circuit()(*args)
-                # Ensure all circuit wires are part of the tape even for empty circuits.
-                for wire in range(_num_qubits):
-                    qml.Identity(wire)
-                return qml.state()
-
-            for cp in circuit_parameter_tuples:
-                circuit_values.append(np.array(circuit_func(*cp)))
+            rows = list(product(*circuit_parameters))
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
+                worker_count = min(n_jobs, len(rows))
+                chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_statevector_worker,
+                    initargs=(self._device, pennylane_circuit, num_qubits),
+                ) as pool:
+                    circuit_values = [
+                        state
+                        for chunk in pool.map(_pennylane_statevector_chunk, chunks)
+                        for state in chunk
+                    ]
+            else:
+                circuit_values = _pennylane_statevector_rows(
+                    self._device, pennylane_circuit, num_qubits, rows
+                )
             state_vectors.append(circuit_values)
 
         state_vectors = np.array(state_vectors)

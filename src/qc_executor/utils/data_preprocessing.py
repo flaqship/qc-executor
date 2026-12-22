@@ -96,6 +96,11 @@ def _adjust_input(
     elif len(shape) == 1:
         arr = np.asarray(x)
         if x_length == 1:
+            # CRITICAL - ambiguous batch format: for a one-element input a
+            # 1-D array is read as a batch, so x=[0.1, 0.3] behaves like
+            # x=[[0.1], [0.3]], while for x_length == 2 the same spelling is
+            # a single input.  Kept for compatibility; expectation values warn
+            # about it, see qc_executor.base.parameters_base.as_parameter_batch.
             xx = np.array([np.array([xi]) for xi in arr])
             multiple_inputs = shape[0] != 1 if allow_single_array else True
         elif len(arr) == x_length:

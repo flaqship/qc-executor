@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from itertools import product
+from multiprocessing import get_context
 from typing import Any, List, Tuple, cast
 
 import numpy as np
@@ -12,11 +14,66 @@ from qulacs import ParametricQuantumCircuit  # pylint: disable=no-name-in-module
 from qulacs import QuantumState  # pylint: disable=no-name-in-module
 
 from ..base import ExecutorBase, QuantumCircuitBase, QuantumOperatorBase
+from ..base.parallel import resolve_n_jobs, validate_n_jobs
 from ..parameters import Parameter, Parameters
 from ..quantum_circuit import QuantumCircuit
 from ..utils.data_preprocessing import adjust_features, resolve_parameter_batch_size, to_tuple
 from .qulacs_circuit import QulacsCircuit
 from .qulacs_operator import QulacsObservableBatch, QulacsOperator
+
+_WORKER_CONTEXT: dict = {}
+
+
+def _evaluate_qulacs_rows(circuit_func, num_qubits, operator_groups, rows):
+    results = []
+    for row in rows:
+        state = QuantumState(num_qubits)
+        circuit_func(*row).update_quantum_state(state)
+        results.append(
+            [
+                [operator.get_expectation_value(state) for operator in operators]
+                for operators in operator_groups
+            ]
+        )
+    return results
+
+
+def _initialize_qulacs_worker(circuit_data, observable_data):
+    from threadpoolctl import threadpool_limits  # pylint: disable=import-outside-toplevel
+
+    _WORKER_CONTEXT["thread_limit"] = threadpool_limits(limits=1)
+    num_qubits, num_clbits, circuit_ir = circuit_data
+    circuit = QulacsCircuit(num_qubits, num_clbits, _ir=circuit_ir)
+    _WORKER_CONTEXT["num_qubits"] = num_qubits
+    _WORKER_CONTEXT["circuit_func"] = circuit.get_circuit_func()
+    operator_groups = []
+    for operator_qubits, operator_ir, rows in observable_data:
+        observable = QulacsOperator(num_qubits=operator_qubits, _ir=operator_ir)
+        operator_groups.append(
+            [
+                observable.build_operator([value for group in row for value in group])
+                for row in rows
+            ]
+        )
+    _WORKER_CONTEXT["operator_groups"] = operator_groups
+
+
+def _evaluate_qulacs_worker_chunk(rows):
+    return _evaluate_qulacs_rows(
+        _WORKER_CONTEXT["circuit_func"],
+        _WORKER_CONTEXT["num_qubits"],
+        _WORKER_CONTEXT["operator_groups"],
+        rows,
+    )
+
+
+def _evaluate_qulacs_statevector_chunk(rows):
+    results = []
+    for row in rows:
+        state = QuantumState(_WORKER_CONTEXT["num_qubits"])
+        _WORKER_CONTEXT["circuit_func"](*row).update_quantum_state(state)
+        results.append(np.asarray(state.get_vector()))
+    return results
 
 
 class QulacsExecutor(ExecutorBase):
@@ -31,6 +88,10 @@ class QulacsExecutor(ExecutorBase):
         cache_dir (str, optional): Directory for caching.
         max_cache_size (int | None, optional): Maximum number of entries kept
             in each in-memory cache; ``None`` makes them unbounded.
+        n_jobs (int): Number of worker processes for expectation-value and statevector
+            batches. 1 (default) runs serially; -1 uses all CPU cores.
+        parallel_min_batch_size (int): Minimum circuit parameter combinations
+            required to use worker processes. Defaults to 16.
     """
 
     _native_circuit_class = QulacsCircuit
@@ -45,7 +106,18 @@ class QulacsExecutor(ExecutorBase):
         caching: bool | None = None,
         cache_dir: str = "cache",
         max_cache_size: int | None = 4096,
+        n_jobs: int = 1,
+        parallel_min_batch_size: int = 16,
     ):
+
+        self.n_jobs = validate_n_jobs(n_jobs)
+        if (
+            not isinstance(parallel_min_batch_size, int)
+            or isinstance(parallel_min_batch_size, bool)
+            or parallel_min_batch_size < 2
+        ):
+            raise ValueError("parallel_min_batch_size must be an integer of at least 2.")
+        self._parallel_min_batch_size = parallel_min_batch_size
 
         super().__init__(
             shots=shots,
@@ -182,97 +254,82 @@ class QulacsExecutor(ExecutorBase):
         qulacs_circuits, multiple_circuits = self._preprocess_circuits(circuit)
         qulacs_observables, multiple_observables = self._preprocess_operators(observable)
 
+        # Compiled circuit functions and ``build_operator`` take positional
+        # values, so both use ``ParameterSweep.arguments``.
+        circuit_sweeps = [
+            self._parameter_sweep(qulacs_circuit.parameters, parameter_values)
+            for qulacs_circuit in qulacs_circuits
+        ]
+        observable_sweeps = [
+            self._parameter_sweep(qulacs_observable.parameters, parameter_values)
+            for qulacs_observable in qulacs_observables
+        ]
+        self._check_pair_shapes(circuit_sweeps, observable_sweeps)
+
+        observable_data = [
+            (qulacs_observable, sweep.arguments(), sweep.shape)
+            for qulacs_observable, sweep in zip(qulacs_observables, observable_sweeps)
+        ]
+
         values = []
-
-        # Multiple circuits, multiple observables, and multiple parameter
-        # sets (a batch, per named parameter) are all supported and handled
-        # by the nested loops below - see the shape handling after the loop.
-
-        for qulacs_circuit in qulacs_circuits:
-
-            circuit_parameters = []
-            multiple_circuit_parameters = []
-            circuit_parameters_dimension = []
-
-            circuit_values = []
-            for param in qulacs_circuit.parameter_names:
-                if param not in parameter_values:
-                    raise ValueError(
-                        f"Parameter '{param}' not found in provided parameter values."
-                    )
-
-                param_values, multiple_params = adjust_features(
-                    parameter_values[param], qulacs_circuit.parameter_dimensions[param]
+        for qulacs_circuit, circuit_sweep in zip(qulacs_circuits, circuit_sweeps):
+            circuit_shape = circuit_sweep.shape
+            rows = circuit_sweep.arguments()
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
+                qulacs_circuit.get_circuit_func()
+                for worker_observable, _, _ in observable_data:
+                    worker_observable._ensure_compiled()  # pylint: disable=protected-access
+                worker_count = min(n_jobs, len(rows))
+                chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)
+                ]
+                circuit_data = (
+                    qulacs_circuit.num_qubits,
+                    qulacs_circuit.num_clbits,
+                    qulacs_circuit.ir,
                 )
-                circuit_parameters.append(param_values)
-                multiple_circuit_parameters.append(multiple_params)
-                circuit_parameters_dimension.append(qulacs_circuit.parameter_dimensions[param])
+                operator_data = [
+                    (observable.num_qubits, observable.ir, observable_rows)
+                    for observable, observable_rows, _ in observable_data
+                ]
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_qulacs_worker,
+                    initargs=(circuit_data, operator_data),
+                ) as pool:
+                    row_results = [
+                        result
+                        for chunk in pool.map(_evaluate_qulacs_worker_chunk, chunks)
+                        for result in chunk
+                    ]
+            else:
+                operator_groups = [
+                    [
+                        observable.build_operator([value for group in row for value in group])
+                        for row in observable_rows
+                    ]
+                    for observable, observable_rows, _ in observable_data
+                ]
+                row_results = _evaluate_qulacs_rows(
+                    qulacs_circuit.get_circuit_func(),
+                    qulacs_circuit.num_qubits,
+                    operator_groups,
+                    rows,
+                )
+            circuit_values = [
+                [row[index] for row in row_results] for index in range(len(qulacs_observables))
+            ]
+            values.append(
+                [
+                    np.real_if_close(np.asarray(result).reshape((*circuit_shape, *shape)))
+                    for result, (_, _, shape) in zip(circuit_values, observable_data)
+                ]
+            )
 
-            circuit_parameter_tuples = product(*circuit_parameters)
-
-            for cp in circuit_parameter_tuples:
-                cp_values = []
-
-                qulacs_circuit_object = qulacs_circuit.get_circuit_func()(*cp)
-                state = QuantumState(qulacs_circuit.num_qubits)
-                qulacs_circuit_object.update_quantum_state(state)
-
-                for qulacs_observable in qulacs_observables:
-                    observable_values = []
-                    observable_parameters = []
-                    multiple_observable_parameters = []
-                    observable_parameters_dimension = []
-                    for param in qulacs_observable.parameter_names:
-                        if param not in parameter_values:
-                            raise ValueError(
-                                f"Parameter '{param}' not found in provided parameter values."
-                            )
-
-                        param_values, multiple_params = adjust_features(
-                            parameter_values[param], qulacs_observable.parameter_dimensions[param]
-                        )
-                        observable_parameters.append(param_values)
-                        multiple_observable_parameters.append(multiple_params)
-                        observable_parameters_dimension.append(
-                            qulacs_observable.parameter_dimensions[param]
-                        )
-
-                    observable_parameter_tuples = product(*observable_parameters)
-
-                    for obs in observable_parameter_tuples:
-                        qulacs_observable_object = QulacsObservableBatch(
-                            [qulacs_observable]
-                        ).get_operator_func()(*obs[0] if obs else ())
-                        # not sure about the [0] here, but it works for single observables
-                        observable_values.append(
-                            np.real_if_close(
-                                np.array(
-                                    [
-                                        o.get_expectation_value(state)
-                                        for o in qulacs_observable_object
-                                    ][0]
-                                )
-                            )
-                        )
-                    # check for multiple parameter sets
-                    cp_values.append(observable_values)
-                circuit_values.append(cp_values)
-            values.append(circuit_values)
-
-        values = np.array(values)
-        values = np.moveaxis(values, 1, 2)
-        if values.shape[-1] == 1:
-            values = values[..., 0]
-        if values.shape[-1] == 1:
-            values = values[..., 0]
-
-        if not multiple_circuits:
-            values = values[0]
-            if not multiple_observables:
-                values = values[0]
-        else:
-            if not multiple_observables:
-                values = values[:, 0, ...]
+        values = self._squeeze_list_axes(values, multiple_circuits, multiple_observables)
 
         return values
 
@@ -664,16 +721,41 @@ class QulacsExecutor(ExecutorBase):
                 multiple_circuit_parameters.append(multiple_params)
                 circuit_parameters_dimension.append(qulacs_circuit.parameter_dimensions[param])
 
-            circuit_parameter_tuples = product(*circuit_parameters)
+            rows = list(product(*circuit_parameters))
+            n_jobs = resolve_n_jobs(self.n_jobs)
+            if n_jobs > 1 and len(rows) >= self._parallel_min_batch_size:
+                # Compile in the parent so unsupported circuits fail before starting workers.
+                qulacs_circuit.get_circuit_func()
+                worker_count = min(n_jobs, len(rows))
+                chunk_size = max(1, (len(rows) + worker_count * 4 - 1) // (worker_count * 4))
+                chunks = [
+                    rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)
+                ]
+                circuit_data = (
+                    qulacs_circuit.num_qubits,
+                    qulacs_circuit.num_clbits,
+                    qulacs_circuit.ir,
+                )
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=get_context("spawn"),
+                    initializer=_initialize_qulacs_worker,
+                    initargs=(circuit_data, []),
+                ) as pool:
+                    raw_vectors = [
+                        vector
+                        for chunk in pool.map(_evaluate_qulacs_statevector_chunk, chunks)
+                        for vector in chunk
+                    ]
+            else:
+                raw_vectors = []
+                for cp in rows:
+                    state = QuantumState(qulacs_circuit.num_qubits)
+                    qulacs_circuit.get_circuit_func()(*cp).update_quantum_state(state)
+                    raw_vectors.append(np.asarray(state.get_vector()))
 
-            for cp in circuit_parameter_tuples:
-                qulacs_circuit_object = qulacs_circuit.get_circuit_func()(*cp)
-                state = QuantumState(qulacs_circuit.num_qubits)
-                qulacs_circuit_object.update_quantum_state(state)
-
-                state_vector = np.array(state.get_vector())
-                indices = reverse_bits_array(len(state_vector), qulacs_circuit.num_qubits)
-                circuit_values.append(state_vector[indices])
+            indices = reverse_bits_array(2**qulacs_circuit.num_qubits, qulacs_circuit.num_qubits)
+            circuit_values = [state_vector[indices] for state_vector in raw_vectors]
             state_vectors.append(circuit_values)
 
         state_vectors = np.array(state_vectors)
